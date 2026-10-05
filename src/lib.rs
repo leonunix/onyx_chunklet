@@ -33,7 +33,8 @@ pub mod write_path;
 pub use error::{ChunkletError, ChunkletResult};
 pub use ld::degrade::SuspectMember;
 pub use ld::{
-    HealthyRead, LdDescriptor, LdList, LdMirror, LdPlain, LdRaid0, LdRaid5, LdRaid6, LogicalDisk,
+    HealthyRead, LdDescriptor, LdList, LdMirror, LdPlain, LdRaid0, LdRaid5, LdRaid6,
+    LockContentionStats, LogicalDisk,
 };
 pub use metrics::{LdMetrics, PdMetrics, PdOperationalState, PoolMetrics};
 pub use pd::PhysicalDisk;

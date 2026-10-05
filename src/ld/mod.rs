@@ -30,6 +30,7 @@ pub use raid0::LdRaid0;
 pub use raid5::LdRaid5;
 pub use raid6::LdRaid6;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -205,6 +206,67 @@ pub(crate) struct StripeLockTable {
     /// LV2 ring writes adjacent keys from independent callers and must stay
     /// ungrouped, or grouping would serialize the ack path.
     group_shift: u32,
+    /// `group + 1` of the batch that last took each bucket EXCLUSIVELY (`0` =
+    /// never). Read only when a batch finds its bucket held, to tell the two
+    /// causes of a batch-vs-batch wait apart: the holder is in the SAME group
+    /// (neighbouring keys — grouping granularity, or a true overlap) or in a
+    /// DIFFERENT one that merely hashed to the same bucket (aliasing). They want
+    /// opposite fixes: finer groups vs more buckets.
+    owner_group: Vec<AtomicU64>,
+    contention: LockContention,
+}
+
+/// Why a batched exclusive acquisition had to wait. See [`LockContentionStats`].
+#[derive(Default)]
+struct LockContention {
+    write_calls: AtomicU64,
+    write_buckets: AtomicU64,
+    same_group: AtomicU64,
+    same_group_ns: AtomicU64,
+    alias: AtomicU64,
+    alias_ns: AtomicU64,
+    reader: AtomicU64,
+    reader_ns: AtomicU64,
+}
+
+/// Cumulative contention of one lock table's batched exclusive acquisitions
+/// (`write_keys` / `write_key_range`). Difference two snapshots.
+///
+/// Each contended bucket is classified once, at the moment its `try_write`
+/// fails, by who holds it: a writer whose recorded group equals ours
+/// (`same_group`), a writer in another group (`alias`), or no writer — readers,
+/// or a holder that released between the probe and the classification
+/// (`reader`). The classification reads the holder's group without
+/// synchronizing with it, so it is a census, not a proof; the `_ns` fields are
+/// the wait for that bucket alone, so a batch that queues on several buckets
+/// splits its wait across them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LockContentionStats {
+    pub write_calls: u64,
+    /// Buckets those calls took after dedup — the footprint.
+    pub write_buckets: u64,
+    pub same_group: u64,
+    pub same_group_ns: u64,
+    pub alias: u64,
+    pub alias_ns: u64,
+    pub reader: u64,
+    pub reader_ns: u64,
+}
+
+impl LockContention {
+    fn snapshot(&self) -> LockContentionStats {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        LockContentionStats {
+            write_calls: g(&self.write_calls),
+            write_buckets: g(&self.write_buckets),
+            same_group: g(&self.same_group),
+            same_group_ns: g(&self.same_group_ns),
+            alias: g(&self.alias),
+            alias_ns: g(&self.alias_ns),
+            reader: g(&self.reader),
+            reader_ns: g(&self.reader_ns),
+        }
+    }
 }
 
 impl StripeLockTable {
@@ -218,7 +280,56 @@ impl StripeLockTable {
         Self {
             buckets: (0..STRIPE_LOCK_BUCKETS).map(|_| RwLock::new(())).collect(),
             group_shift,
+            owner_group: (0..STRIPE_LOCK_BUCKETS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            contention: LockContention::default(),
         }
+    }
+
+    pub(crate) fn contention_stats(&self) -> LockContentionStats {
+        self.contention.snapshot()
+    }
+
+    /// Exclusive acquisition of `(bucket, group)` pairs, ascending by bucket and
+    /// deduplicated — the shared body of every batched write acquisition, so
+    /// they all keep one global order AND one contention census.
+    fn write_buckets(&self, mut buckets: Vec<(usize, u64)>) -> Vec<RwLockWriteGuard<'_, ()>> {
+        buckets.sort_unstable();
+        buckets.dedup_by_key(|(bucket, _)| *bucket);
+        let c = &self.contention;
+        c.write_calls.fetch_add(1, Ordering::Relaxed);
+        c.write_buckets
+            .fetch_add(buckets.len() as u64, Ordering::Relaxed);
+        buckets
+            .into_iter()
+            .map(|(bucket, group)| {
+                let lock = &self.buckets[bucket];
+                let guard = match lock.try_write() {
+                    Some(guard) => guard,
+                    None => {
+                        let (count, ns) = if !lock.is_locked_exclusive() {
+                            (&c.reader, &c.reader_ns)
+                        } else if self.owner_group[bucket].load(Ordering::Relaxed)
+                            == group.wrapping_add(1)
+                        {
+                            (&c.same_group, &c.same_group_ns)
+                        } else {
+                            (&c.alias, &c.alias_ns)
+                        };
+                        // Counted before the wait, so the census is visible
+                        // while the holder still holds.
+                        count.fetch_add(1, Ordering::Relaxed);
+                        let started = std::time::Instant::now();
+                        let guard = lock.write();
+                        ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        guard
+                    }
+                };
+                self.owner_group[bucket].store(group.wrapping_add(1), Ordering::Relaxed);
+                guard
+            })
+            .collect()
     }
 
     /// Key -> bucket. Grouping happens BEFORE the mix so a contiguous run
@@ -264,23 +375,19 @@ impl StripeLockTable {
     }
 
     pub(crate) fn write_key_range(&self, first: u64, last: u64) -> Vec<RwLockWriteGuard<'_, ()>> {
-        let mut buckets: Vec<usize> = (first..=last).map(|key| self.bucket(key)).collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        buckets
-            .into_iter()
-            .map(|bucket| self.buckets[bucket].write())
-            .collect()
+        self.write_buckets(
+            (first..=last)
+                .map(|key| (self.bucket(key), key >> self.group_shift))
+                .collect(),
+        )
     }
 
     pub(crate) fn write_keys(&self, keys: &[u64]) -> Vec<RwLockWriteGuard<'_, ()>> {
-        let mut buckets: Vec<usize> = keys.iter().copied().map(|key| self.bucket(key)).collect();
-        buckets.sort_unstable();
-        buckets.dedup();
-        buckets
-            .into_iter()
-            .map(|bucket| self.buckets[bucket].write())
-            .collect()
+        self.write_buckets(
+            keys.iter()
+                .map(|&key| (self.bucket(key), key >> self.group_shift))
+                .collect(),
+        )
     }
 
     /// Read-lock the union of `keys`' buckets in ONE globally-sorted batch.
@@ -535,5 +642,84 @@ mod stripe_lock_tests {
                 "{level:?} carries sequential-append traffic and must not group"
             );
         }
+    }
+
+    /// Spin until `probe` says the waiter has been classified, then release the
+    /// holder. Classification is counted BEFORE the wait, so this cannot hang on
+    /// a waiter that is already parked.
+    fn hold_until(table: &StripeLockTable, probe: impl Fn(&LockContentionStats) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !probe(&table.contention_stats()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "waiter never classified"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// A batch waiting on a writer of the SAME group (neighbouring keys under
+    /// grouping) is counted as `same_group`, not as aliasing.
+    #[test]
+    fn contention_census_same_group() {
+        let table = StripeLockTable::with_group_shift(STRIPE_LOCK_GROUP_SHIFT_BATCHED);
+        std::thread::scope(|scope| {
+            let held = table.write_keys(&[0]);
+            let waiter = scope.spawn(|| drop(table.write_keys(&[1])));
+            hold_until(&table, |s| s.same_group == 1);
+            drop(held);
+            waiter.join().unwrap();
+        });
+        let s = table.contention_stats();
+        assert_eq!((s.same_group, s.alias, s.reader), (1, 0, 0));
+        assert_eq!((s.write_calls, s.write_buckets), (2, 2));
+    }
+
+    /// Two keys of DIFFERENT groups that hash to one bucket: the wait is aliasing.
+    #[test]
+    fn contention_census_alias() {
+        let table = StripeLockTable::with_group_shift(STRIPE_LOCK_GROUP_SHIFT_BATCHED);
+        let unit = 1u64 << STRIPE_LOCK_GROUP_SHIFT_BATCHED;
+        let target = table.bucket(0);
+        let other = (1..)
+            .map(|group| group * unit)
+            .find(|&key| table.bucket(key) == target)
+            .expect("64K buckets: some other group aliases bucket 0");
+        std::thread::scope(|scope| {
+            let held = table.write_keys(&[0]);
+            let waiter = scope.spawn(|| drop(table.write_keys(&[other])));
+            hold_until(&table, |s| s.alias == 1);
+            drop(held);
+            waiter.join().unwrap();
+        });
+        let s = table.contention_stats();
+        assert_eq!((s.same_group, s.alias, s.reader), (0, 1, 0));
+    }
+
+    /// A batch waiting on READERS is neither: there is no writer group to compare.
+    #[test]
+    fn contention_census_reader() {
+        let table = StripeLockTable::with_group_shift(STRIPE_LOCK_GROUP_SHIFT_BATCHED);
+        std::thread::scope(|scope| {
+            let held = table.read_keys(&[0]);
+            let waiter = scope.spawn(|| drop(table.write_keys(&[0])));
+            hold_until(&table, |s| s.reader == 1);
+            drop(held);
+            waiter.join().unwrap();
+        });
+        let s = table.contention_stats();
+        assert_eq!((s.same_group, s.alias, s.reader), (0, 0, 1));
+    }
+
+    /// Uncontended batches count calls and footprint and nothing else.
+    #[test]
+    fn contention_census_uncontended() {
+        let table = StripeLockTable::with_group_shift(0);
+        drop(table.write_keys(&[1, 2, 3, 2]));
+        drop(table.write_key_range(10, 13));
+        let s = table.contention_stats();
+        assert_eq!((s.write_calls, s.write_buckets), (2, 7));
+        assert_eq!(s.same_group + s.alias + s.reader, 0);
+        assert_eq!(s.same_group_ns + s.alias_ns + s.reader_ns, 0);
     }
 }

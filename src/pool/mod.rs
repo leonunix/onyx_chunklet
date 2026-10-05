@@ -740,6 +740,25 @@ impl Pool {
             .map(|rt| rt.stripe_locks.group_shift())
     }
 
+    /// Contention census of a live LD's two lock tables, `(range, stripe)`:
+    /// the outer `range_locks` every runtime IO takes, and the inner
+    /// `stripe_locks` the RAID write paths and rebuild share. `None` if the
+    /// pool holds no such LD. Cumulative — difference two snapshots.
+    pub fn lock_contention_of(
+        &self,
+        ld_id: LdId,
+    ) -> Option<(
+        crate::ld::LockContentionStats,
+        crate::ld::LockContentionStats,
+    )> {
+        self.state.read().ld_runtime.get(&ld_id).map(|rt| {
+            (
+                rt.range_locks.contention_stats(),
+                rt.stripe_locks.contention_stats(),
+            )
+        })
+    }
+
     /// Public read accessor for PD health. Phase 5 only ever returns
     /// `Healthy` or `Failed` — the latter only set by `open_with_missing`.
     pub fn pd_health(&self, id: PdId) -> Option<PdHealth> {
