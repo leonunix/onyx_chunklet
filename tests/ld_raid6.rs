@@ -11,7 +11,7 @@ use onyx_chunklet::io::{AlignedBuf, IoBackend, RawDevice, StripRead, StripWrite}
 use onyx_chunklet::ld::raid6::LdRaid6;
 use onyx_chunklet::pool::LdSpec;
 use onyx_chunklet::types::{ChunkletState, BLOCK_SIZE};
-use onyx_chunklet::LogicalDisk;
+use onyx_chunklet::{HealthyRead, LogicalDisk};
 use onyx_chunklet::{Pool, PoolConfig};
 use tempfile::TempDir;
 
@@ -358,6 +358,64 @@ fn raid6_read_at_multi_strip_is_one_submit() {
 /// data position. The failed segment is reconstructed inline (at its own
 /// sub-strip offset — it is not a whole strip) and the healthy ones still go out
 /// in one batch.
+/// The healthy-only read reads what `read_many_at` reads, and refuses (with
+/// the buffers left usable) as soon as any segment would need parity.
+#[test]
+fn raid6_try_read_many_healthy_reads_or_bails_without_consuming_ops() {
+    let dir = TempDir::new().unwrap();
+    let (pool, _) = make_pool(&dir, 5);
+    let id = pool.create_ld(LdSpec::raid6(3, 1, 1, 16)).unwrap();
+    let ld = pool.open_ld(id).unwrap();
+    let block = BLOCK_SIZE as usize;
+    let strip = 16 * block;
+    let payload: Vec<u8> = (0..3 * strip).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+    ld.write_at(0, &payload).unwrap();
+    drop(ld);
+    let desc = pool.find_ld(id).unwrap();
+
+    // Healthy: one segment per data position, all read straight.
+    let r6 = LdRaid6::open(desc.clone(), &pds_map(&pool)).unwrap();
+    let offsets = [block as u64, (strip + 2 * block) as u64, (2 * strip) as u64];
+    let mut bufs = [vec![0u8; block], vec![0u8; 2 * block], vec![0u8; strip]];
+    let mut ops: Vec<(u64, &mut [u8])> = offsets
+        .iter()
+        .copied()
+        .zip(bufs.iter_mut().map(Vec::as_mut_slice))
+        .collect();
+    assert_eq!(
+        r6.try_read_many_healthy(&mut ops).unwrap(),
+        HealthyRead::Done
+    );
+    drop(ops);
+    for (&offset, got) in offsets.iter().zip(&bufs) {
+        assert_eq!(got, &payload[offset as usize..offset as usize + got.len()]);
+    }
+
+    // Open-failed data position 0: bail, then the SAME ops read via reconstruct.
+    let mut pds = pds_map(&pool);
+    pds.remove(&desc.members[0].pd);
+    let degraded = LdRaid6::open(desc.clone(), &pds).unwrap();
+    let mut got = vec![0u8; 3 * strip];
+    let mut ops = [(0u64, got.as_mut_slice())];
+    assert_eq!(
+        degraded.try_read_many_healthy(&mut ops).unwrap(),
+        HealthyRead::NeedsLock
+    );
+    degraded.read_many_at(&mut ops).unwrap();
+    drop(ops);
+    assert_eq!(got, payload);
+
+    // Runtime read fault on a member still believed healthy: bail too.
+    pool.pd(desc.members[0].pd).unwrap().set_read_faulting(true);
+    let faulting = LdRaid6::open(desc, &pds_map(&pool)).unwrap();
+    let mut got = vec![0u8; block];
+    let mut ops = [(0u64, got.as_mut_slice())];
+    assert_eq!(
+        faulting.try_read_many_healthy(&mut ops).unwrap(),
+        HealthyRead::NeedsLock
+    );
+}
+
 #[test]
 fn raid6_read_many_strip_crossing_over_failed_position() {
     let dir = TempDir::new().unwrap();

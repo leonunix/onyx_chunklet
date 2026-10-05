@@ -8,19 +8,44 @@
 //! `create_ld` / `drop_ld` / `admit` are serialized.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::allocator::{plan_alloc, AllocRequest, PdFreeView};
 use crate::chunklet::ChunkletHeader;
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::ld::descriptor::LdDescriptor;
-use crate::ld::{compute_strip_bytes, LdMirror, LdPlain, LdRaid0, LdRaid5, LdRaid6, LogicalDisk};
+use crate::ld::{
+    compute_strip_bytes, HealthyRead, LdMirror, LdPlain, LdRaid0, LdRaid5, LdRaid6, LogicalDisk,
+};
 use crate::pd::PhysicalDisk;
 use crate::pool::{LdRuntime, Pool};
 use crate::types::{
     ChunkletState, HaDomain, LdId, LdRole, PdId, RaidLevel, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE,
 };
 use crate::write_path as wp;
+
+/// Process-wide switch: reads on an LD with a healthy-only read path
+/// ([`LogicalDisk::try_read_many_healthy`], RAID6 today) skip the outer range
+/// lock and fall back to it only when a segment needs a reconstruct.
+///
+/// ⚠ Off by default because it drops a guarantee the locked path gives: a read
+/// overlapping a concurrent write to the SAME bytes may see a mix of old and
+/// new. Turn it on only for an embedder that never reads bytes it is
+/// concurrently writing (onyx's LV3: it reads committed PBAs only, and the
+/// allocator never hands a live PBA to a writer). What it buys: the range lock
+/// is keyed per strip and grouped (`lock_group_shift`), so on a fragmented
+/// LD a read of a LIVE block blocks behind a batch write of the free blocks
+/// around it for the whole batch.
+static UNLOCKED_HEALTHY_READS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_unlocked_healthy_reads(enabled: bool) {
+    UNLOCKED_HEALTHY_READS.store(enabled, Ordering::Relaxed);
+}
+
+pub fn unlocked_healthy_reads_enabled() -> bool {
+    UNLOCKED_HEALTHY_READS.load(Ordering::Relaxed)
+}
 
 struct RuntimeLogicalDisk {
     inner: Arc<dyn LogicalDisk>,
@@ -35,6 +60,27 @@ impl RuntimeLogicalDisk {
             inner,
             runtime,
             opened_epoch,
+        }
+    }
+
+    /// The healthy-only read, when the switch is on. `true` = `ops` are read
+    /// and the caller is done; `false` = take the locked path. Runs under the
+    /// caller's `io_lock` read guard like every other IO.
+    fn try_read_unlocked(&self, ops: &mut [(u64, &mut [u8])]) -> ChunkletResult<bool> {
+        if !unlocked_healthy_reads_enabled() {
+            return Ok(false);
+        }
+        self.runtime.check_open(self.id(), self.opened_epoch)?;
+        match self.inner.try_read_many_healthy(ops)? {
+            HealthyRead::Done => {
+                wp::add(&wp::RT_READ_UNLOCKED, 1);
+                Ok(true)
+            }
+            HealthyRead::NeedsLock => {
+                wp::add(&wp::RT_READ_UNLOCKED_FALLBACKS, 1);
+                Ok(false)
+            }
+            HealthyRead::Unsupported => Ok(false),
         }
     }
 
@@ -65,8 +111,14 @@ impl LogicalDisk for RuntimeLogicalDisk {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> ChunkletResult<()> {
         self.runtime.check_open(self.id(), self.opened_epoch)?;
         let _lifecycle = self.runtime.io_lock.read();
+        wp::add(&wp::RT_READ_CALLS, 1);
+        if self.try_read_unlocked(&mut [(offset, &mut *buf)])? {
+            return Ok(());
+        }
         let (first, last) = self.range_keys(offset, buf.len());
+        let range_started = std::time::Instant::now();
         let _range = self.runtime.range_locks.read_key_range(first, last);
+        wp::record_since(&wp::RT_READ_RANGE_LOCK_NS, range_started);
         self.runtime.check_open(self.id(), self.opened_epoch)?;
         self.inner.read_at(offset, buf)
     }
@@ -74,6 +126,10 @@ impl LogicalDisk for RuntimeLogicalDisk {
     fn read_many_at(&self, ops: &mut [(u64, &mut [u8])]) -> ChunkletResult<()> {
         self.runtime.check_open(self.id(), self.opened_epoch)?;
         let _lifecycle = self.runtime.io_lock.read();
+        wp::add(&wp::RT_READ_CALLS, 1);
+        if self.try_read_unlocked(ops)? {
+            return Ok(());
+        }
         // Collect every key across all ops and acquire the read locks in ONE
         // globally-sorted batch, exactly mirroring `write_many_at`'s
         // `write_keys`. Acquiring per-op (each `read_key_range` sorted only
@@ -84,7 +140,9 @@ impl LogicalDisk for RuntimeLogicalDisk {
             let (first, last) = self.range_keys(*offset, buf.len());
             keys.extend(first..=last);
         }
+        let range_started = std::time::Instant::now();
         let _range = self.runtime.range_locks.read_keys(&keys);
+        wp::record_since(&wp::RT_READ_RANGE_LOCK_NS, range_started);
         self.runtime.check_open(self.id(), self.opened_epoch)?;
         self.inner.read_many_at(ops)
     }

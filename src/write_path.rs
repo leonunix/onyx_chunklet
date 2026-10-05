@@ -41,6 +41,18 @@ counters!(
     RT_TOTAL_NS,
 );
 
+// The read side of the same wrapper: `range_locks.read_keys` is the only
+// read<->write barrier in the crate, and a foreground read waiting there sits
+// behind a whole LV3 batch write (box 2026-10-05: 384 waits/s at a 14.6 ms mean
+// on onyx's io workers). `UNLOCKED` / `FALLBACKS` count the healthy-only path
+// that skips it (`pool::set_unlocked_healthy_reads`).
+counters!(
+    RT_READ_CALLS,
+    RT_READ_RANGE_LOCK_NS,
+    RT_READ_UNLOCKED,
+    RT_READ_UNLOCKED_FALLBACKS,
+);
+
 counters!(
     R6_BATCH_CALLS,
     R6_BATCH_OPS,
@@ -137,6 +149,15 @@ pub struct WritePathStats {
     /// Whole wrapper call. `rt_total - rt_inner` is what the RAID6 ledger cannot
     /// see, and the four legs above must cover it.
     pub rt_total_ns: u64,
+    /// `RuntimeLogicalDisk::read_at` / `read_many_at` entries (all raid levels).
+    pub rt_read_calls: u64,
+    /// `range_locks.read_keys` on the locked read path: time a read waited for
+    /// a writer holding (or queued on) one of its buckets.
+    pub rt_read_range_lock_ns: u64,
+    /// Reads served by the healthy-only path, without the range lock.
+    pub rt_read_unlocked: u64,
+    /// Healthy-only attempts that needed a reconstruct and re-read locked.
+    pub rt_read_unlocked_fallbacks: u64,
     /// `write_many_at` entries that took the batched RAID6 path.
     pub r6_batch_calls: u64,
     /// Caller-supplied ops (one per LD-level write) across those batches.
@@ -243,6 +264,10 @@ pub fn stats() -> WritePathStats {
         rt_range_lock_ns: g(&RT_RANGE_LOCK_NS),
         rt_inner_ns: g(&RT_INNER_NS),
         rt_total_ns: g(&RT_TOTAL_NS),
+        rt_read_calls: g(&RT_READ_CALLS),
+        rt_read_range_lock_ns: g(&RT_READ_RANGE_LOCK_NS),
+        rt_read_unlocked: g(&RT_READ_UNLOCKED),
+        rt_read_unlocked_fallbacks: g(&RT_READ_UNLOCKED_FALLBACKS),
         r6_batch_calls: g(&R6_BATCH_CALLS),
         r6_batch_ops: g(&R6_BATCH_OPS),
         r6_batch_stripes: g(&R6_BATCH_STRIPES),

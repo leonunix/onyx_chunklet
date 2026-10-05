@@ -78,6 +78,19 @@ pub(crate) trait ReconstructEngine: Send + Sync {
     ) -> ChunkletResult<()>;
 }
 
+/// Outcome of [`LogicalDisk::try_read_many_healthy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthyRead {
+    /// Every byte was read straight from its strip; nothing needed parity.
+    Done,
+    /// Some segment would need a reconstruct (open-failed member, or a runtime
+    /// read fault). The buffers may be partially filled; read them again on
+    /// the locked path.
+    NeedsLock,
+    /// This LD has no healthy-only read path.
+    Unsupported,
+}
+
 /// Public interface every LD implementation exposes.
 pub trait LogicalDisk: Send + Sync {
     fn id(&self) -> LdId;
@@ -105,6 +118,20 @@ pub trait LogicalDisk: Send + Sync {
             self.read_at(*offset, buf)?;
         }
         Ok(())
+    }
+
+    /// Read `ops` like [`Self::read_many_at`], but ONLY from the strips that
+    /// hold the bytes: no segment may be rebuilt from parity. Bails with
+    /// [`HealthyRead::NeedsLock`] instead of reconstructing, and leaves `ops`
+    /// usable for a second read.
+    ///
+    /// This is what lets a read skip the pool's outer range lock: on a parity
+    /// LD the read side of that lock exists only so a reconstruct sees a
+    /// consistent stripe, and a read that reconstructs nothing touches no byte
+    /// any other caller's write touches unless the caller itself reads bytes it
+    /// is concurrently writing. Default: [`HealthyRead::Unsupported`].
+    fn try_read_many_healthy(&self, _ops: &mut [(u64, &mut [u8])]) -> ChunkletResult<HealthyRead> {
+        Ok(HealthyRead::Unsupported)
     }
 
     /// Write exactly `buf.len()` bytes at `offset`. Same alignment rules.

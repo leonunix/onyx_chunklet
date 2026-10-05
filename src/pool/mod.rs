@@ -36,7 +36,7 @@ pub use cpg::{CpgDescriptor, CpgList, CpgSpec};
 pub use disk::{AutoRecoverReport, LdRecoverReport, PdSpareRebalance, SpareRebalanceReport};
 pub use drain::DrainReport;
 pub use fsck::FsckReport;
-pub use ld_ops::LdSpec;
+pub use ld_ops::{set_unlocked_healthy_reads, unlocked_healthy_reads_enabled, LdSpec};
 pub use rebalance::{RebalanceOptions, RebalanceReport};
 pub use rebuild::RebuildReport;
 pub use reintegrate::ReintegrateReport;
@@ -1275,9 +1275,105 @@ fn lock_devices_exclusive(devices: &[RawDevice]) -> ChunkletResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ld::LogicalDisk;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     const PD_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+    /// Serializes the tests that flip the process-wide unlocked-read switch.
+    static UNLOCKED_READS_SWITCH: Mutex<()> = Mutex::new(());
+
+    /// A RAID6 LD holding `blocks` blocks of known bytes, and its runtime.
+    fn raid6_with_payload(
+        dir: &TempDir,
+        blocks: usize,
+    ) -> (Arc<Pool>, Arc<dyn LogicalDisk>, Arc<LdRuntime>, Vec<u8>) {
+        let names = ["pd0", "pd1", "pd2", "pd3", "pd4"];
+        let pool = Pool::create(
+            names.iter().map(|n| sparse(dir, n)).collect(),
+            PoolConfig {
+                spare_pct: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = pool.create_ld(ld_ops::LdSpec::raid6(3, 1, 1, 0)).unwrap();
+        let ld = pool.open_ld(id).unwrap();
+        let block = crate::types::BLOCK_SIZE as usize;
+        let payload: Vec<u8> = (0..blocks * block)
+            .map(|i| ((i * 13 + 5) % 251) as u8)
+            .collect();
+        ld.write_at(0, &payload).unwrap();
+        let runtime = pool.state.read().ld_runtime.get(&id).cloned().unwrap();
+        (pool, ld, runtime, payload)
+    }
+
+    /// Reads block 1 of `ld` on another thread; the receiver yields the bytes.
+    fn read_block_one(ld: &Arc<dyn LogicalDisk>) -> Receiver<Vec<u8>> {
+        let ld = ld.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let block = crate::types::BLOCK_SIZE as usize;
+            let mut buf = vec![0u8; block];
+            let mut ops = [(block as u64, buf.as_mut_slice())];
+            ld.read_many_at(&mut ops).unwrap();
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+
+    /// The mechanism behind `set_unlocked_healthy_reads`: a writer holding the
+    /// range-lock bucket of a block (on onyx's fragmented LV3, a batch writing
+    /// the FREE blocks around a live one) stalls a read of that block only on
+    /// the locked path.
+    #[test]
+    fn healthy_raid6_read_skips_the_range_lock_only_when_switched_on() {
+        let _switch = UNLOCKED_READS_SWITCH.lock();
+        let dir = TempDir::new().unwrap();
+        let (_pool, ld, runtime, payload) = raid6_with_payload(&dir, 8);
+        let block = crate::types::BLOCK_SIZE as usize;
+        let want = &payload[block..2 * block];
+        let held = runtime.range_locks.write_key_range(0, 7);
+
+        set_unlocked_healthy_reads(true);
+        let unlocked = read_block_one(&ld).recv_timeout(Duration::from_secs(5));
+        set_unlocked_healthy_reads(false);
+        assert_eq!(
+            unlocked.expect("a healthy read must not wait for the range-lock writer"),
+            want
+        );
+
+        let locked = read_block_one(&ld);
+        assert!(
+            locked.recv_timeout(Duration::from_millis(200)).is_err(),
+            "with the switch off the read must still wait for the writer"
+        );
+        drop(held);
+        assert_eq!(locked.recv_timeout(Duration::from_secs(5)).unwrap(), want);
+    }
+
+    /// A read that would need a reconstruct never runs unlocked: it falls back,
+    /// re-reads the same buffers under the range lock, and returns the
+    /// reconstructed bytes.
+    #[test]
+    fn unlocked_raid6_read_falls_back_to_the_locked_reconstruct() {
+        let _switch = UNLOCKED_READS_SWITCH.lock();
+        let dir = TempDir::new().unwrap();
+        let (pool, ld, _runtime, payload) = raid6_with_payload(&dir, 8);
+        let block = crate::types::BLOCK_SIZE as usize;
+        let desc = pool.find_ld(ld.id()).unwrap();
+        pool.pd(desc.members[0].pd).unwrap().set_read_faulting(true);
+        let before = crate::write_path::stats();
+        set_unlocked_healthy_reads(true);
+        let mut got = vec![0u8; 8 * block];
+        let result = ld.read_at(0, &mut got);
+        set_unlocked_healthy_reads(false);
+        result.unwrap();
+        assert_eq!(got, payload);
+        let after = crate::write_path::stats();
+        assert!(after.rt_read_unlocked_fallbacks > before.rt_read_unlocked_fallbacks);
+    }
 
     fn sparse(dir: &TempDir, name: &str) -> RawDevice {
         let path = dir.path().join(name);

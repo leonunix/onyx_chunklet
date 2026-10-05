@@ -76,7 +76,7 @@ use crate::ld::gf256;
 use crate::ld::parity;
 use crate::ld::{
     compute_strip_bytes, parallel_strip_reads, resolve_members, submit_strip_writes_detailed,
-    LogicalDisk, ReconstructEngine, StripRead, StripWrite, StripeLockTable,
+    HealthyRead, LogicalDisk, ReconstructEngine, StripRead, StripWrite, StripeLockTable,
 };
 use crate::pd::PhysicalDisk;
 use crate::pool::{new_rebuild_cell, PdHealth, RebuildCell};
@@ -351,6 +351,21 @@ impl LdRaid6 {
         out: &mut Vec<StripRead<'b>>,
         ctxs: &mut Vec<(usize, usize)>,
     ) -> ChunkletResult<()> {
+        self.carve_reads_with(offset, buf, out, ctxs, true)
+            .map(|_| ())
+    }
+
+    /// [`Self::carve_reads`], with the inline reconstruct optional. With
+    /// `reconstruct = false` a segment on an open-failed position stops the
+    /// carve and returns `Ok(false)` instead (the healthy-only read path).
+    fn carve_reads_with<'b>(
+        &self,
+        offset: u64,
+        buf: &'b mut [u8],
+        out: &mut Vec<StripRead<'b>>,
+        ctxs: &mut Vec<(usize, usize)>,
+        reconstruct: bool,
+    ) -> ChunkletResult<bool> {
         let mut cursor = offset;
         let mut rest: &'b mut [u8] = buf;
         while !rest.is_empty() {
@@ -364,6 +379,9 @@ impl LdRaid6 {
                 .failed_data_positions(addr.set_idx)
                 .contains(&addr.data_pos)
             {
+                if !reconstruct {
+                    return Ok(false);
+                }
                 self.reconstruct_unmodified_data(
                     addr.set_idx,
                     addr.data_pos,
@@ -384,7 +402,7 @@ impl LdRaid6 {
             // sub-strip range through the effective-failed-set dispatch.
             ctxs.push((addr.set_idx, addr.data_pos));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Submit a carved batch, falling back to the per-segment reconstruct when a
@@ -709,6 +727,26 @@ impl LogicalDisk for LdRaid6 {
             self.carve_reads(*offset, buf, &mut reads, &mut ctxs)?;
         }
         self.submit_carved_reads(&mut reads, &ctxs)
+    }
+
+    fn try_read_many_healthy(&self, ops: &mut [(u64, &mut [u8])]) -> ChunkletResult<HealthyRead> {
+        for (offset, buf) in ops.iter() {
+            self.ensure_aligned(*offset, buf.len())?;
+        }
+        // Reborrow rather than `mem::take` (as `read_many_at` does): on a bail
+        // the caller re-reads the same `ops` on the locked path.
+        let mut reads: Vec<StripRead> = Vec::with_capacity(ops.len());
+        let mut ctxs: Vec<(usize, usize)> = Vec::new();
+        for (offset, buf) in ops.iter_mut() {
+            if !self.carve_reads_with(*offset, buf, &mut reads, &mut ctxs, false)? {
+                return Ok(HealthyRead::NeedsLock);
+            }
+        }
+        match parallel_strip_reads(&mut reads) {
+            Ok(()) => Ok(HealthyRead::Done),
+            Err(e) if is_runtime_read_fault(&e) => Ok(HealthyRead::NeedsLock),
+            Err(e) => Err(e),
+        }
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()> {
