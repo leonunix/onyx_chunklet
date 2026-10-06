@@ -759,6 +759,27 @@ impl Pool {
         })
     }
 
+    /// Switch a live LD's two key lock tables (outer range, inner stripe)
+    /// between hashed buckets and exact range locks. Returns the previous mode,
+    /// `None` if the pool holds no such LD.
+    ///
+    /// Quiesces the LD by taking its `io_lock` for write — it waits out
+    /// in-flight IO and holds new IO for the instant of the switch. That is what
+    /// makes the switch safe: every range and stripe acquisition (foreground,
+    /// rebuild backfill, rebalance copy) happens under `io_lock.read()`, so
+    /// neither table has a holder while the switch runs, and a holder of one
+    /// implementation can never be missed by an acquirer of the other.
+    pub fn set_exact_key_locks(&self, ld_id: LdId, exact: bool) -> Option<bool> {
+        // Clone the runtime and drop the state guard BEFORE the io_lock: never
+        // hold `state` across a wait for in-flight IO.
+        let runtime = self.state.read().ld_runtime.get(&ld_id).cloned()?;
+        let _quiesce = runtime.io_lock.write();
+        let was = runtime.range_locks.is_exact();
+        runtime.range_locks.set_exact(exact);
+        runtime.stripe_locks.set_exact(exact);
+        Some(was)
+    }
+
     /// Public read accessor for PD health. Phase 5 only ever returns
     /// `Healthy` or `Failed` — the latter only set by `open_with_missing`.
     pub fn pd_health(&self, id: PdId) -> Option<PdHealth> {
