@@ -6,6 +6,7 @@
 //! batch, and fail-stops on a non-recoverable wait error.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::fmt;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
@@ -13,6 +14,7 @@ use io_uring::{squeue, IoUring};
 
 use super::coalesced_wait_enabled;
 use crate::error::{ChunkletError, ChunkletResult};
+use crate::io::scratch::submit_scratch_enabled;
 use crate::write_path as wp;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,9 +119,9 @@ pub(super) fn push_and_drain_windowed(
     let slot = wp::class_slot();
     let mut pushed = 0usize;
 
-    let driven = drive_completions_observed(
+    let driven = drive_completions_into(
         expected,
-        |remaining| {
+        |remaining, harvest| {
             // `remaining` counts SQEs of this batch not yet completed, so
             // `expected - remaining` is what has completed and the difference
             // from `pushed` is what the kernel currently owns.
@@ -170,13 +172,11 @@ pub(super) fn push_and_drain_windowed(
             // wave is a barrier. A wake still harvests the WHOLE CQ.
             wp::add(&wp::SUBMIT_ENTERS[slot], 1);
             ring.submit_and_wait(1)?;
-            Ok(ring
-                .completion()
-                .map(|cqe| RawCompletion {
-                    user_data: cqe.user_data(),
-                    result: cqe.result(),
-                })
-                .collect())
+            harvest.extend(ring.completion().map(|cqe| RawCompletion {
+                user_data: cqe.user_data(),
+                result: cqe.result(),
+            }));
+            Ok(())
         },
         on_drain,
     );
@@ -247,9 +247,9 @@ pub(super) fn wait_and_drain_with_mode(
     // Hoisted out of the wait closure: one thread-local read per wave instead of
     // one per `io_uring_enter`, and the class cannot change mid-wave anyway.
     let slot = wp::class_slot();
-    match drive_completions_observed(
+    match drive_completions_into(
         expected,
-        |remaining| {
+        |remaining, harvest| {
             wp::add(&wp::SUBMIT_ENTERS[slot], 1);
             // `remaining` counts SQEs of THIS batch that have not completed yet,
             // so it never exceeds what is still in flight — waiting for all of
@@ -257,14 +257,11 @@ pub(super) fn wait_and_drain_with_mode(
             // the CQ is twice the SQ, so the harvest cannot overflow either.
             let want = if coalesce { remaining.max(1) } else { 1 };
             ring.submit_and_wait(want)?;
-            let completions = ring
-                .completion()
-                .map(|cqe| RawCompletion {
-                    user_data: cqe.user_data(),
-                    result: cqe.result(),
-                })
-                .collect();
-            Ok(completions)
+            harvest.extend(ring.completion().map(|cqe| RawCompletion {
+                user_data: cqe.user_data(),
+                result: cqe.result(),
+            }));
+            Ok(())
         },
         on_drain,
     ) {
@@ -323,34 +320,92 @@ fn drive_completions(
     Ok(drive_completions_observed(expected, move |_| wait_once(), &mut |_| {})?.completions)
 }
 
-/// `wait_once` receives the number of completions still outstanding for this
-/// batch so a caller can wait for all of them in one syscall instead of one
-/// wake per CQE. Harvesting more than requested is fine — the loop counts what
-/// actually arrived.
+/// [`drive_completions_into`] for a `wait_once` that returns each wave's CQEs
+/// as a fresh `Vec` (the tests' shape).
+#[cfg(test)]
 fn drive_completions_observed(
     expected: usize,
     mut wait_once: impl FnMut(usize) -> std::io::Result<Vec<RawCompletion>>,
     on_drain: &mut impl FnMut(&[ValidatedCompletion]),
 ) -> std::io::Result<DrivenBatch> {
-    let mut results = vec![None; expected];
+    drive_completions_into(
+        expected,
+        move |remaining, harvest| {
+            harvest.extend(wait_once(remaining)?);
+            Ok(())
+        },
+        on_drain,
+    )
+}
+
+thread_local! {
+    /// The CQ drain's result slots, handed back by [`BatchCompletions::recycle`],
+    /// and its per-wave CQE / validated lists (`io::scratch`). Empty at rest.
+    static DRAIN_RESULTS: Cell<Vec<Option<i32>>> = const { Cell::new(Vec::new()) };
+    static DRAIN_WAVE: Cell<(Vec<RawCompletion>, Vec<ValidatedCompletion>)> =
+        const { Cell::new((Vec::new(), Vec::new())) };
+}
+
+impl BatchCompletions {
+    /// Give `results` back to this thread's drain (`io::scratch`) once the
+    /// caller is done with it. Dropping a `BatchCompletions` is also fine.
+    pub(super) fn recycle(self) {
+        if submit_scratch_enabled() {
+            let mut results = self.results;
+            results.clear();
+            DRAIN_RESULTS.set(results);
+        }
+    }
+}
+
+/// `wait_once` receives the number of completions still outstanding for this
+/// batch so a caller can wait for all of them in one syscall instead of one
+/// wake per CQE, and appends what it harvested to the (empty) list it is given.
+/// Harvesting more than requested is fine — the loop counts what actually
+/// arrived.
+fn drive_completions_into(
+    expected: usize,
+    mut wait_once: impl FnMut(usize, &mut Vec<RawCompletion>) -> std::io::Result<()>,
+    on_drain: &mut impl FnMut(&[ValidatedCompletion]),
+) -> std::io::Result<DrivenBatch> {
+    let pooled = submit_scratch_enabled();
+    let mut results = if pooled {
+        DRAIN_RESULTS.take()
+    } else {
+        Vec::new()
+    };
+    results.clear();
+    results.resize(expected, None);
+    let (mut harvest, mut validated) = if pooled {
+        DRAIN_WAVE.take()
+    } else {
+        Default::default()
+    };
     let mut completed = 0usize;
     let mut protocol_errors = Vec::new();
     let mut observer_panic = None;
 
     while completed < expected {
-        let completions = match wait_once(expected - completed) {
-            Ok(completions) => completions,
+        if !pooled {
+            // Off: a fresh pair per wave, the shape from before `io::scratch`.
+            harvest = Vec::new();
+            validated = Vec::new();
+        }
+        harvest.clear();
+        match wait_once(expected - completed, &mut harvest) {
+            Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
-        };
-        if completions.is_empty() {
+        }
+        if harvest.is_empty() {
             return Err(std::io::Error::other(
                 "io_uring wait reported success without a CQE",
             ));
         }
 
-        let mut validated = Vec::with_capacity(completions.len());
-        for completion in completions {
+        validated.clear();
+        validated.reserve(harvest.len());
+        for completion in harvest.drain(..) {
             completed = completed.saturating_add(1);
             let Ok(index) = usize::try_from(completion.user_data) else {
                 protocol_errors.push(format!(
@@ -380,6 +435,10 @@ fn drive_completions_observed(
                 observer_panic = Some(payload);
             }
         }
+    }
+    if pooled {
+        validated.clear();
+        DRAIN_WAVE.set((harvest, validated));
     }
 
     if completed != expected {
@@ -425,6 +484,59 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// `drive_completions_into` twice on one thread with `io::scratch` ON, a
+    /// growing then a shrinking batch: each run's `results` must be exact (the
+    /// reused slot Vec is re-sized and re-cleared, never leaking the previous
+    /// batch's `Some`s), and a `recycle()`d result Vec's capacity is reused. The
+    /// switch is process-global, so this holds the shared lock and restores the
+    /// value; correctness does not depend on the switch, only the capacity check.
+    #[test]
+    fn scratch_drain_reuses_result_slots_across_growing_and_shrinking_batches() {
+        let _guard = crate::io::scratch::SWITCH_TEST_LOCK.lock();
+        let previous = submit_scratch_enabled();
+        crate::io::set_submit_scratch(true);
+
+        let run = |expected: usize| {
+            let mut next = 0usize;
+            drive_completions_into(
+                expected,
+                |_, harvest| {
+                    // Two CQEs per wave (or what is left), in reverse order.
+                    let n = (expected - next).min(2);
+                    for k in (0..n).rev() {
+                        harvest.push(RawCompletion {
+                            user_data: (next + k) as u64,
+                            result: 4096 + (next + k) as i32,
+                        });
+                    }
+                    next += n;
+                    Ok(())
+                },
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+        let check = |driven: &DrivenBatch, expected: usize| {
+            assert_eq!(driven.completions.protocol_error, None);
+            let want: Vec<Option<i32>> = (0..expected).map(|i| Some(4096 + i as i32)).collect();
+            assert_eq!(driven.completions.results, want);
+        };
+
+        let first = run(9);
+        check(&first, 9);
+        let cap = first.completions.results.capacity();
+        first.completions.recycle();
+        let second = run(3);
+        check(&second, 3);
+        let reused = second.completions.results.capacity() >= cap;
+        second.completions.recycle();
+        let third = run(5);
+        check(&third, 5);
+        third.completions.recycle();
+        crate::io::set_submit_scratch(previous);
+        assert!(reused, "recycled result Vec capacity was not reused");
+    }
 
     #[test]
     fn interrupted_wait_retries_and_partial_progress_is_collected() {

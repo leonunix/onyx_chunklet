@@ -70,6 +70,7 @@ use std::sync::Arc;
 use crossbeam_channel::Sender;
 
 use crate::error::{ChunkletError, ChunkletResult};
+use crate::io::scratch::{recycle_vec, submit_scratch_enabled};
 use crate::ld::degrade::{absorb_degraded, is_runtime_read_fault, SuspectMember};
 use crate::ld::descriptor::LdDescriptor;
 use crate::ld::gf256;
@@ -83,6 +84,14 @@ use crate::pool::{new_rebuild_cell, PdHealth, RebuildCell};
 use crate::types::{
     LdId, LdRole, PdId, RaidLevel, BLOCK_SIZE, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE,
 };
+use crate::write_path as wp;
+
+thread_local! {
+    /// `try_read_many_healthy`'s carve output, reused across calls
+    /// (`io::scratch`). Always empty at rest.
+    static HEALTHY_READ_SCRATCH: std::cell::Cell<(Vec<StripRead<'static>>, Vec<(usize, usize)>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+}
 
 mod batched;
 mod reconstruct;
@@ -403,6 +412,27 @@ impl LdRaid6 {
             ctxs.push((addr.set_idx, addr.data_pos));
         }
         Ok(true)
+    }
+
+    /// The healthy-only read of `ops` through `reads` / `ctxs` (empty on entry).
+    /// Reborrows rather than `mem::take` (as `read_many_at` does): on a bail
+    /// the caller re-reads the same `ops` on the locked path.
+    fn read_many_healthy_into<'b>(
+        &self,
+        ops: &'b mut [(u64, &mut [u8])],
+        reads: &mut Vec<StripRead<'b>>,
+        ctxs: &mut Vec<(usize, usize)>,
+    ) -> ChunkletResult<HealthyRead> {
+        for (offset, buf) in ops.iter_mut() {
+            if !self.carve_reads_with(*offset, buf, reads, ctxs, false)? {
+                return Ok(HealthyRead::NeedsLock);
+            }
+        }
+        match parallel_strip_reads(reads) {
+            Ok(()) => Ok(HealthyRead::Done),
+            Err(e) if is_runtime_read_fault(&e) => Ok(HealthyRead::NeedsLock),
+            Err(e) => Err(e),
+        }
     }
 
     /// Submit a carved batch, falling back to the per-segment reconstruct when a
@@ -733,20 +763,21 @@ impl LogicalDisk for LdRaid6 {
         for (offset, buf) in ops.iter() {
             self.ensure_aligned(*offset, buf.len())?;
         }
-        // Reborrow rather than `mem::take` (as `read_many_at` does): on a bail
-        // the caller re-reads the same `ops` on the locked path.
-        let mut reads: Vec<StripRead> = Vec::with_capacity(ops.len());
-        let mut ctxs: Vec<(usize, usize)> = Vec::new();
-        for (offset, buf) in ops.iter_mut() {
-            if !self.carve_reads_with(*offset, buf, &mut reads, &mut ctxs, false)? {
-                return Ok(HealthyRead::NeedsLock);
-            }
+        let pooled = submit_scratch_enabled();
+        let (spare_reads, mut ctxs) = if pooled {
+            HEALTHY_READ_SCRATCH.take()
+        } else {
+            Default::default()
+        };
+        let mut reads: Vec<StripRead> = recycle_vec(spare_reads);
+        reads.reserve(ops.len());
+        let outcome = self.read_many_healthy_into(ops, &mut reads, &mut ctxs);
+        if pooled {
+            wp::add(&wp::RT_READ_SCRATCH, 1);
+            ctxs.clear();
+            HEALTHY_READ_SCRATCH.set((recycle_vec(reads), ctxs));
         }
-        match parallel_strip_reads(&mut reads) {
-            Ok(()) => Ok(HealthyRead::Done),
-            Err(e) if is_runtime_read_fault(&e) => Ok(HealthyRead::NeedsLock),
-            Err(e) => Err(e),
-        }
+        outcome
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()> {

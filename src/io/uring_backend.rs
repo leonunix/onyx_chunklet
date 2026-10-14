@@ -939,50 +939,102 @@ fn coalesced_write_groups(ops: &[StripWrite<'_>]) -> WriteGroups {
     WriteGroups { order, spans }
 }
 
+/// `submit_read_chunk`'s per-call `Vec`s (`io::scratch`), empty at rest. The
+/// pointers in `ptrs` are only meaningful within one call.
+#[derive(Default)]
+struct ReadChunkScratch {
+    targets: Vec<(i32, u64)>,
+    bounces: Vec<Option<AlignedBuf>>,
+    ptrs: Vec<(*mut u8, u32)>,
+    entries: Vec<squeue::Entry>,
+    successful: Vec<bool>,
+}
+
+impl ReadChunkScratch {
+    fn clear(&mut self) {
+        self.targets.clear();
+        self.bounces.clear();
+        self.ptrs.clear();
+        self.entries.clear();
+        self.successful.clear();
+    }
+}
+
+thread_local! {
+    static READ_CHUNK_SCRATCH: std::cell::Cell<ReadChunkScratch> = const {
+        std::cell::Cell::new(ReadChunkScratch {
+            targets: Vec::new(),
+            bounces: Vec::new(),
+            ptrs: Vec::new(),
+            entries: Vec::new(),
+            successful: Vec::new(),
+        })
+    };
+}
+
 fn submit_read_chunk(ring: &mut IoUring, ops: &mut [StripRead<'_>]) -> ChunkletResult<()> {
-    let mut targets: Vec<(i32, u64)> = Vec::with_capacity(ops.len());
+    let pooled = crate::io::scratch::submit_scratch_enabled();
+    let mut scratch = if pooled {
+        READ_CHUNK_SCRATCH.take()
+    } else {
+        ReadChunkScratch::default()
+    };
+    let result = submit_read_chunk_with(ring, ops, &mut scratch);
+    if pooled {
+        scratch.clear();
+        READ_CHUNK_SCRATCH.set(scratch);
+    }
+    result
+}
+
+fn submit_read_chunk_with(
+    ring: &mut IoUring,
+    ops: &mut [StripRead<'_>],
+    s: &mut ReadChunkScratch,
+) -> ChunkletResult<()> {
+    s.targets.reserve(ops.len());
     for op in ops.iter() {
         let abs = op.pd.chunklet_user_abs_offset(
             op.chunklet_index,
             op.in_chunklet_off,
             op.data.len() as u64,
         )?;
-        targets.push((op.pd.raw_fd(), abs));
+        s.targets.push((op.pd.raw_fd(), abs));
     }
 
-    let mut bounces: Vec<Option<AlignedBuf>> = Vec::with_capacity(ops.len());
-    let mut ptrs: Vec<(*mut u8, u32)> = Vec::with_capacity(ops.len());
-    for (op, (_fd, abs)) in ops.iter_mut().zip(targets.iter()) {
+    s.bounces.reserve(ops.len());
+    s.ptrs.reserve(ops.len());
+    for (op, (_fd, abs)) in ops.iter_mut().zip(s.targets.iter()) {
         let ptr = op.data.as_mut_ptr();
         let len = op.data.len();
         if is_direct_aligned(*abs, len, ptr as usize) {
-            ptrs.push((ptr, len as u32));
-            bounces.push(None);
+            s.ptrs.push((ptr, len as u32));
+            s.bounces.push(None);
         } else {
             let mut buf = AlignedBuf::new(len)?;
-            ptrs.push((buf.as_mut_slice().as_mut_ptr(), len as u32));
-            bounces.push(Some(buf));
+            s.ptrs.push((buf.as_mut_slice().as_mut_ptr(), len as u32));
+            s.bounces.push(Some(buf));
         }
     }
 
-    let entries: Vec<squeue::Entry> = (0..ops.len())
-        .map(|i| {
-            let (fd, abs) = targets[i];
-            let (ptr, len) = ptrs[i];
-            opcode::Read::new(types::Fd(fd), ptr, len)
-                .offset(abs)
-                .build()
-                .user_data(i as u64)
-        })
-        .collect();
-    push_batch(ring, &entries, "io_uring read")?;
+    s.entries.reserve(ops.len());
+    s.entries.extend((0..ops.len()).map(|i| {
+        let (fd, abs) = s.targets[i];
+        let (ptr, len) = s.ptrs[i];
+        opcode::Read::new(types::Fd(fd), ptr, len)
+            .offset(abs)
+            .build()
+            .user_data(i as u64)
+    }));
+    push_batch(ring, &s.entries, "io_uring read")?;
     let completions = wait_and_drain(ring, ops.len(), "io_uring read");
-    let mut first_err = completions.protocol_error.map(|error| {
+    let mut first_err = completions.protocol_error.as_ref().map(|error| {
         ChunkletError::Io(std::io::Error::other(format!(
             "io_uring read completion protocol: {error}"
         )))
     });
-    let mut successful = vec![false; ops.len()];
+    s.successful.resize(ops.len(), false);
+    let successful = &mut s.successful;
     let mut short_indices = Vec::new();
     for (index, result) in completions.results.iter().enumerate() {
         let Some(res) = *result else {
@@ -993,19 +1045,21 @@ fn submit_read_chunk(ring: &mut IoUring, ops: &mut [StripRead<'_>]) -> ChunkletR
             if first_err.is_none() {
                 first_err = Some(ChunkletError::Io(std::io::Error::from_raw_os_error(errno)));
             }
-        } else if res as u32 == ptrs[index].1 {
+        } else if res as u32 == s.ptrs[index].1 {
             successful[index] = true;
-        } else if is_positive_short(res, ptrs[index].1) {
+        } else if is_positive_short(res, s.ptrs[index].1) {
             short_indices.push(index);
         } else if first_err.is_none() {
             let reason = if res == 0 { "zero-length" } else { "oversized" };
             first_err = Some(ChunkletError::Io(std::io::Error::other(format!(
                 "io_uring {reason} read completion op_idx={index}: {res} for {} bytes",
-                ptrs[index].1
+                s.ptrs[index].1
             ))));
         }
     }
+    completions.recycle();
 
+    let bounces = &mut s.bounces;
     let recovered = attempt_all_indices(
         &short_indices,
         |index| {
@@ -1902,6 +1956,74 @@ mod tests {
             expected[at..at + 4096].copy_from_slice(write.data);
         }
         assert_eq!(got, expected);
+    }
+
+    /// `submit_reads` on one thread with `io::scratch` ON, repeatedly, with
+    /// batches that grow then shrink and one destination that is not block
+    /// aligned (forcing the bounce path): the thread-local `ReadChunkScratch`
+    /// must come back empty each call and every byte must match. The switch is
+    /// process-global, so this takes the shared lock and restores the value.
+    #[test]
+    fn submit_reads_with_scratch_reuses_thread_state_across_batches() {
+        let _guard = crate::io::scratch::SWITCH_TEST_LOCK.lock();
+        let dir = TempDir::new().unwrap();
+        let pd = test_pd(&dir, "pd0", 0, false);
+        let backend = match UringBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("io_uring unavailable; skipping scratch submit_reads: {error}");
+                return;
+            }
+        };
+        let pages = aligned_pages(16);
+        pd.write_chunklet_user(0, 0, pages.as_slice()).unwrap();
+        let expected = pages.as_slice();
+
+        let previous = crate::io::submit_scratch_enabled();
+        crate::io::set_submit_scratch(true);
+        for (round, count) in [3usize, 12, 1, 8, 2].into_iter().enumerate() {
+            let mut bufs: Vec<AlignedBuf> =
+                (0..count).map(|_| AlignedBuf::new(4096).unwrap()).collect();
+            // Unaligned heap destination: forces the bounce path.
+            let mut unaligned = vec![0u8; 4096 + 1];
+            {
+                let mut ops: Vec<StripRead<'_>> = bufs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, buf)| StripRead {
+                        pd: pd.clone(),
+                        chunklet_index: 0,
+                        in_chunklet_off: (((i + round) % 16) * 4096) as u64,
+                        data: buf.as_mut_slice(),
+                    })
+                    .collect();
+                ops.push(StripRead {
+                    pd: pd.clone(),
+                    chunklet_index: 0,
+                    in_chunklet_off: 4096 * 5,
+                    data: &mut unaligned[1..],
+                });
+                let result = backend.submit_reads(&mut ops);
+                if let Err(error) = result {
+                    crate::io::set_submit_scratch(previous);
+                    panic!("round {round}: {error:?}");
+                }
+            }
+            for (i, buf) in bufs.iter().enumerate() {
+                let at = ((i + round) % 16) * 4096;
+                assert_eq!(
+                    buf.as_slice(),
+                    &expected[at..at + 4096],
+                    "round {round} op {i}"
+                );
+            }
+            assert_eq!(
+                &unaligned[1..],
+                &expected[4096 * 5..4096 * 6],
+                "round {round} bounce"
+            );
+        }
+        crate::io::set_submit_scratch(previous);
     }
 
     #[test]

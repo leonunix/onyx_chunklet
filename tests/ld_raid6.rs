@@ -416,6 +416,95 @@ fn raid6_try_read_many_healthy_reads_or_bails_without_consuming_ops() {
     );
 }
 
+/// Serialises the tests that flip the process-global `io::scratch` switch.
+static SCRATCH_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The healthy batched read must return identical bytes whether its per-thread
+/// carve scratch is off, on, or on again with carve output that has grown (or
+/// shrunk) since the previous call. `rt_read_scratch` counts pooled calls: it
+/// must stay still while the switch is off and move once it is on. Correctness
+/// never depends on the switch value, so only the counter reads are gated.
+#[test]
+fn raid6_try_read_many_healthy_is_identical_with_and_without_scratch() {
+    let _guard = SCRATCH_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new().unwrap();
+    let (pool, _) = make_pool(&dir, 5);
+    let id = pool.create_ld(LdSpec::raid6(3, 1, 1, 16)).unwrap();
+    let ld = pool.open_ld(id).unwrap();
+    let block = BLOCK_SIZE as usize;
+    let strip = 16 * block;
+    let payload: Vec<u8> = (0..12 * strip)
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    ld.write_at(0, &payload).unwrap();
+    drop(ld);
+    let desc = pool.find_ld(id).unwrap();
+    let r6 = LdRaid6::open(desc, &pds_map(&pool)).unwrap();
+    let ld = pool.open_ld(id).unwrap();
+
+    // Batches of varied sizes/offsets: the carve output grows, shrinks, grows.
+    let batches: Vec<Vec<(u64, usize)>> = vec![
+        vec![(block as u64, block)],
+        (0..9)
+            .map(|i| ((i * strip + block) as u64, 2 * block))
+            .collect(),
+        vec![((strip - block) as u64, 3 * block), (0, strip)],
+        (0..16)
+            .map(|i| ((i * 5 * block) as u64, (1 + i % 4) * block))
+            .collect(),
+        vec![(2 * strip as u64, 3 * strip)],
+    ];
+    let read_via = |healthy: bool, batch: &[(u64, usize)]| -> Vec<Vec<u8>> {
+        let mut bufs: Vec<Vec<u8>> = batch.iter().map(|&(_, n)| vec![0u8; n]).collect();
+        let mut ops: Vec<(u64, &mut [u8])> = batch
+            .iter()
+            .map(|&(o, _)| o)
+            .zip(bufs.iter_mut().map(Vec::as_mut_slice))
+            .collect();
+        if healthy {
+            assert_eq!(
+                r6.try_read_many_healthy(&mut ops).unwrap(),
+                HealthyRead::Done
+            );
+        } else {
+            ld.read_many_at(&mut ops).unwrap();
+        }
+        drop(ops);
+        bufs
+    };
+    let check = |healthy: bool| {
+        for batch in &batches {
+            let got = read_via(healthy, batch);
+            for (&(offset, len), buf) in batch.iter().zip(&got) {
+                assert_eq!(buf, &payload[offset as usize..offset as usize + len]);
+            }
+        }
+    };
+
+    let previous = onyx_chunklet::io::submit_scratch_enabled();
+    onyx_chunklet::io::set_submit_scratch(false);
+    let off_before = onyx_chunklet::write_path_stats().rt_read_scratch;
+    check(true);
+    check(false);
+    assert_eq!(
+        onyx_chunklet::write_path_stats().rt_read_scratch,
+        off_before,
+        "switch off must not use the scratch"
+    );
+
+    onyx_chunklet::io::set_submit_scratch(true);
+    let on_before = onyx_chunklet::write_path_stats().rt_read_scratch;
+    check(true);
+    check(false);
+    check(true); // again: reused Vecs after growth
+    let on_after = onyx_chunklet::write_path_stats().rt_read_scratch;
+    onyx_chunklet::io::set_submit_scratch(previous);
+    assert!(
+        on_after >= on_before + 2 * batches.len() as u64,
+        "switch on should pool every healthy call: {on_before} -> {on_after}"
+    );
+}
+
 #[test]
 fn raid6_read_many_strip_crossing_over_failed_position() {
     let dir = TempDir::new().unwrap();

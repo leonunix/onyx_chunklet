@@ -53,6 +53,10 @@ counters!(
     RT_READ_UNLOCKED_FALLBACKS,
 );
 
+// Healthy reads that ran on their thread's reused `Vec`s (`io::scratch`): the
+// switch's self-proof, moves only while it is on.
+counters!(RT_READ_SCRATCH);
+
 counters!(
     R6_BATCH_CALLS,
     R6_BATCH_OPS,
@@ -158,6 +162,8 @@ pub struct WritePathStats {
     pub rt_read_unlocked: u64,
     /// Healthy-only attempts that needed a reconstruct and re-read locked.
     pub rt_read_unlocked_fallbacks: u64,
+    /// Healthy-only reads run on reused per-thread `Vec`s (`io::scratch`).
+    pub rt_read_scratch: u64,
     /// `write_many_at` entries that took the batched RAID6 path.
     pub r6_batch_calls: u64,
     /// Caller-supplied ops (one per LD-level write) across those batches.
@@ -268,6 +274,7 @@ pub fn stats() -> WritePathStats {
         rt_read_range_lock_ns: g(&RT_READ_RANGE_LOCK_NS),
         rt_read_unlocked: g(&RT_READ_UNLOCKED),
         rt_read_unlocked_fallbacks: g(&RT_READ_UNLOCKED_FALLBACKS),
+        rt_read_scratch: g(&RT_READ_SCRATCH),
         r6_batch_calls: g(&R6_BATCH_CALLS),
         r6_batch_ops: g(&R6_BATCH_OPS),
         r6_batch_stripes: g(&R6_BATCH_STRIPES),
