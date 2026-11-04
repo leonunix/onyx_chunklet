@@ -170,8 +170,7 @@ pub(super) fn push_and_drain_windowed(
             // point of a window is to refill as soon as there is room, and
             // `coalesced_wait`'s "one enter per wave" only makes sense when the
             // wave is a barrier. A wake still harvests the WHOLE CQ.
-            wp::add(&wp::SUBMIT_ENTERS[slot], 1);
-            ring.submit_and_wait(1)?;
+            super::spin::submit_and_wait(ring, 1, slot)?;
             harvest.extend(ring.completion().map(|cqe| RawCompletion {
                 user_data: cqe.user_data(),
                 result: cqe.result(),
@@ -250,13 +249,12 @@ pub(super) fn wait_and_drain_with_mode(
     match drive_completions_into(
         expected,
         |remaining, harvest| {
-            wp::add(&wp::SUBMIT_ENTERS[slot], 1);
             // `remaining` counts SQEs of THIS batch that have not completed yet,
             // so it never exceeds what is still in flight — waiting for all of
             // them cannot block forever. Batches are capped at `URING_DEPTH` and
             // the CQ is twice the SQ, so the harvest cannot overflow either.
             let want = if coalesce { remaining.max(1) } else { 1 };
-            ring.submit_and_wait(want)?;
+            super::spin::submit_and_wait(ring, want, slot)?;
             harvest.extend(ring.completion().map(|cqe| RawCompletion {
                 user_data: cqe.user_data(),
                 result: cqe.result(),

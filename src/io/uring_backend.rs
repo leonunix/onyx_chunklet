@@ -46,6 +46,7 @@ const MAX_COALESCED_WRITE_BYTES: usize = 256 * 1024;
 
 mod batch;
 mod execution;
+mod spin;
 mod stream;
 
 use batch::{
@@ -53,6 +54,10 @@ use batch::{
     ValidatedCompletion,
 };
 pub(crate) use execution::ExecutionPoolBackend;
+pub use spin::{
+    set_spin_wait_classes, set_spin_wait_us, spin_wait_classes, spin_wait_us,
+    DEFAULT_SPIN_WAIT_US, MAX_SPIN_WAIT_US, SPIN_WAIT_ALL_CLASSES,
+};
 use execution::ScopedWritePools;
 
 /// Holds the first observer panic while terminal IO recovery continues. The

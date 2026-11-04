@@ -97,6 +97,9 @@ class_counters!(
     SUBMIT_COPY_NS,
     SUBMIT_BUILD_NS,
     SUBMIT_WAIT_NS,
+    SUBMIT_SPIN_HITS,
+    SUBMIT_SPIN_MISSES,
+    SUBMIT_SPIN_NS,
 );
 
 /// Index of the class the calling thread is currently submitting under.
@@ -246,6 +249,14 @@ pub struct SubmitClassStats {
     /// Push + `io_uring_enter` + CQ drain, summed over waves. With
     /// `uring_coalesced_wait = false` this includes one enter per completion.
     pub wait_ns: u64,
+    /// Waits that spun on the CQ (`uring_backend::set_spin_wait_classes`) and
+    /// found what they wanted inside the budget — the sleeps that never
+    /// happened. Zero while the class does not spin.
+    pub spin_hits: u64,
+    /// Waits whose spin ran out of budget and then slept anyway.
+    pub spin_misses: u64,
+    /// Time spent spinning, hits and misses together (inside `wait_ns`).
+    pub spin_ns: u64,
 }
 
 impl SubmitClassStats {
@@ -300,6 +311,9 @@ pub fn stats() -> WritePathStats {
             copy_ns: g(&SUBMIT_COPY_NS[i]),
             build_ns: g(&SUBMIT_BUILD_NS[i]),
             wait_ns: g(&SUBMIT_WAIT_NS[i]),
+            spin_hits: g(&SUBMIT_SPIN_HITS[i]),
+            spin_misses: g(&SUBMIT_SPIN_MISSES[i]),
+            spin_ns: g(&SUBMIT_SPIN_NS[i]),
         }),
     }
 }
