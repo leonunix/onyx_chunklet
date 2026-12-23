@@ -5,12 +5,13 @@
 mod common;
 
 use onyx_chunklet::io::RawDevice;
-use onyx_chunklet::pool::LdSpec;
+use onyx_chunklet::pool::{LdSpec, PdHealth};
+use onyx_chunklet::superblock::{pool_pd_flags, PoolPdEntry};
 use onyx_chunklet::types::ChunkletState;
-use onyx_chunklet::PoolConfig;
+use onyx_chunklet::{PdId, Pool, PoolConfig};
 use tempfile::TempDir;
 
-use common::{make_pool, open_full};
+use common::{make_pool, open_full, open_subset, pattern};
 
 const PD_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -101,4 +102,110 @@ fn admit_persists_then_full_reopen_serves_io() {
     let mut readback = vec![0u8; payload.len()];
     ld2.read_at(0, &mut readback).unwrap();
     assert_eq!(readback, payload);
+}
+
+fn admit(pool: &Pool, path: &std::path::Path) -> PdId {
+    let cfg = PoolConfig {
+        spare_pct: 0,
+        ..Default::default()
+    };
+    pool.admit(RawDevice::open_or_create(path, PD_SIZE).unwrap(), cfg)
+        .unwrap()
+}
+
+/// The PD list every attached PD holds, after checking that they all agree.
+fn pd_list(pool: &Pool) -> Vec<PoolPdEntry> {
+    let mut lists = pool.list_pds().into_iter().map(|info| {
+        let (body, _, _) = pool.pd(info.pd_id).unwrap().snapshot();
+        assert_eq!(body.pool_pd_count as usize, body.pd_list.len());
+        body.pd_list
+    });
+    let first = lists.next().unwrap();
+    assert!(lists.all(|l| l == first), "PDs disagree on the pd_list");
+    first
+}
+
+/// Regression: admit numbered the new PD by the count of ATTACHED PDs. With PD 1
+/// of 4 missing it took seq 3, dropping the healthy PD 3 from the pool.
+#[test]
+fn admit_on_a_pool_with_a_missing_pd_keeps_every_pd_and_takes_the_rebuild() {
+    let dir = TempDir::new().unwrap();
+    let (pool, mut paths) = make_pool(&dir, 4);
+    let id = pool.create_ld(LdSpec::raid5(3, 1, 1, 0)).unwrap();
+    let payload = pattern(11, 768 << 10, 0);
+    pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+    let before = pd_list(&pool);
+    drop(pool);
+    let check = |pool: &Pool, what: &str| {
+        let mut got = vec![0u8; payload.len()];
+        pool.open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+        assert!(got == payload, "{what}: data differs");
+    };
+
+    let pool = open_subset(&paths, &[1]);
+    let missing = pool.failed_pds()[0];
+    paths.push(dir.path().join("new"));
+    let new = admit(&pool, &paths[4]);
+    let after = pd_list(&pool);
+    assert_eq!(after[..4], before[..]);
+    assert_eq!((after[4].pd_id, after[4].pd_seq), (new, 4));
+    assert_eq!(after.len(), 5);
+    drop(pool);
+
+    let pool = open_subset(&paths, &[1]);
+    assert_eq!(pd_list(&pool), after);
+    assert_eq!(pool.failed_pds(), vec![missing]);
+    assert_eq!(pool.pd_count(), 4);
+    check(&pool, "degraded, after admit");
+
+    // Every other PD already holds a member, so the rebuild must use the new one.
+    assert_eq!(pool.rebuild_ld(id).unwrap().rebuilt_members, 1);
+    let desc = pool.find_ld(id).unwrap();
+    assert!(desc.members.iter().any(|m| m.pd == new));
+    assert!(desc.members.iter().all(|m| m.pd != missing));
+    check(&pool, "rebuilt");
+
+    // With the dead PD retired the pool is whole again under a strict open.
+    pool.retire_failed_pd(missing).unwrap();
+    drop(pool);
+    paths.remove(1);
+    drop(open_full(&paths));
+    // Losing another PD makes reads depend on what the rebuild wrote.
+    check(&open_subset(&paths, &[0]), "degraded, relying on the new PD");
+}
+
+/// Regression: admit rewrote every entry with `flags: 0`, so a failed PD came
+/// back as healthy, with stale data, at the next open.
+#[test]
+fn failed_but_attached_pd_stays_failed_across_admit_and_reopen() {
+    let dir = TempDir::new().unwrap();
+    let (pool, mut paths) = make_pool(&dir, 5);
+    let ids: Vec<PdId> = pool.list_pds().iter().map(|i| i.pd_id).collect();
+    pool.drain_pd(ids[0]).unwrap();
+    drop(pool);
+    // PD 4 is away while PD 2 is failed, so it comes back with an older list,
+    // and then collects more commits of its own than any other PD.
+    let pool = open_subset(&paths, &[4]);
+    pool.mark_pd_failed(ids[2]).unwrap();
+    let before = pd_list(&pool);
+    assert_eq!(before[0].flags, pool_pd_flags::DRAINED);
+    assert_eq!(before[2].flags, pool_pd_flags::FAILED);
+    drop(pool);
+    let pool = open_full(&paths);
+    let returned = pool.pd(ids[4]).unwrap();
+    for _ in 0..10 {
+        returned.commit_manifest(|_, _| Ok(())).unwrap();
+    }
+    assert_eq!(returned.snapshot().0.pd_list[2].flags, 0);
+    drop(returned);
+
+    paths.push(dir.path().join("new"));
+    let new = admit(&pool, &paths[5]);
+    assert_eq!(pd_list(&pool)[..5], before[..]);
+    drop(pool);
+
+    let pool = open_full(&paths);
+    assert_eq!(pd_list(&pool)[..5], before[..]);
+    assert_eq!(pool.failed_pds(), vec![ids[2]]);
+    assert_eq!(pool.pd_health(new), Some(PdHealth::Healthy));
 }

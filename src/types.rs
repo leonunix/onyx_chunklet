@@ -44,14 +44,17 @@ pub const CHUNKLET_HEADER_BYTES: u64 = 4096;
 
 /// On-disk superblock format version. Bumped on any layout change.
 ///
+/// v4: LD descriptor length is u32 (`ld/descriptor.rs`), so a fragmented LD may
+/// use the whole slot instead of 64 KiB.
+///
 /// v3: 32 MiB superblock slot capacity (`SUPERBLOCK_SLOT_CAPACITY`) inside a
 /// 128 MiB reserved region, with LENGTH-AWARE slot encoding (CRC follows the
 /// body; only the used block-aligned prefix is written). Removes the 4028-byte
 /// manifest wall (LD `num_rows` was capped ~13) and gives fault-rebuild /
 /// large-pool headroom. v2: per-position RLE extent descriptors in a single
-/// 4 KiB slot. v1: explicit per-chunklet members. v1/v2 pools are hard-rejected
+/// 4 KiB slot. v1: explicit per-chunklet members. Older pools are hard-rejected
 /// — recreate the pool (Phase 0-7 policy: no on-disk migration).
-pub const SUPERBLOCK_VERSION: u32 = 3;
+pub const SUPERBLOCK_VERSION: u32 = 4;
 
 /// Magic for chunklet superblock: ASCII "ONYXCHK1".
 pub const SUPERBLOCK_MAGIC: &[u8; 8] = b"ONYXCHK1";

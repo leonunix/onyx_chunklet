@@ -28,6 +28,16 @@ pub enum ChunkletError {
     #[error("no valid superblock on {path}")]
     NoValidSuperblock { path: PathBuf },
 
+    #[error(
+        "{path} has superblock version {found}, this build reads only version {supported}; \
+         there is no on-disk migration: recreate the pool or use the build that wrote it"
+    )]
+    UnsupportedVersion {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
+
     #[error("pool device {path} is held by another process (flock LOCK_EX failed)")]
     PoolLocked { path: PathBuf },
 

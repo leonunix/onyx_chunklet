@@ -11,7 +11,7 @@
 //! 1 failure per set, Raid6 up to 2. More failures than the level can
 //! cover return `Invariant("unrecoverable")`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -40,6 +40,11 @@ use crate::types::{ChunkletState, LdId, LdRole, PdId, RaidLevel};
 /// synchronous, so a batch held ~256 buckets for ~25 ms and devastated
 /// foreground writes.)
 const REBUILD_BATCH_BYTES: u64 = 256 * 1024;
+
+/// A rebuild may leave a target PD this fraction of a PD (0.8%) fuller than
+/// strict balancing would, in exchange for long descriptor runs. Zero below 128
+/// chunklets per PD, where descriptors are small anyway.
+const RUN_SLACK_DIVISOR: u32 = 128;
 
 #[derive(Clone, Debug)]
 pub struct RebuildReport {
@@ -140,8 +145,10 @@ impl Pool {
                             m.pd
                         ))
                     })?;
-                    let (_, bitmap, _) = pd.snapshot();
-                    Ok(matches!(bitmap.get(m.chunklet_index)?, ChunkletState::Bad))
+                    Ok(matches!(
+                        pd.chunklet_state(m.chunklet_index)?,
+                        ChunkletState::Bad
+                    ))
                 }
                 None => Ok(true),
             }
@@ -186,39 +193,19 @@ impl Pool {
 
         // Plan the spare placement (same as blocking): new_desc points failed
         // positions at fresh chunklets on live PDs outside the surviving set.
-        let mut new_desc = desc.clone();
-        let mut working_free = self.snapshot_working_free(&pds_snapshot)?;
-        for pd in &draining {
-            working_free.remove(pd);
-        }
+        let new_desc = self.plan_placement(&desc, &failed_per_set, &pds_snapshot, &draining)?;
         // Shadow allocations per PD (Free->Migrating up front; flipped to Used
         // per-set at commit). The freed-old-member set is computed per-set at
         // commit time from `desc` vs `committed_desc`, not globally here.
         let mut new_alloc_by_pd: BTreeMap<PdId, Vec<(u32, LdRole, u8)>> = BTreeMap::new();
         for (set_idx, failed) in failed_per_set.iter().enumerate() {
-            if failed.is_empty() {
-                continue;
-            }
-            let base = set_idx * n_per_set;
-            let mut used_pds: Vec<PdId> = (0..n_per_set)
-                .filter(|i| !failed.contains(i))
-                .map(|i| desc.members[base + i].pd)
-                .collect();
-            for &failed_pos in failed {
-                let old_member = desc.members[base + failed_pos];
-                let role = old_member.role;
-                let new_gen = old_member.generation.wrapping_add(1);
-                let target_pd = pick_replacement_pd(&working_free, &pds_snapshot, &used_pds)?;
-                let chunklet_idx = working_free.get_mut(&target_pd).unwrap().remove(0);
-                used_pds.push(target_pd);
-                new_alloc_by_pd
-                    .entry(target_pd)
-                    .or_default()
-                    .push((chunklet_idx, role, new_gen));
-                let m = &mut new_desc.members[base + failed_pos];
-                m.pd = target_pd;
-                m.chunklet_index = chunklet_idx;
-                m.generation = new_gen;
+            for &pos in failed {
+                let m = &new_desc.members[set_idx * n_per_set + pos];
+                new_alloc_by_pd.entry(m.pd).or_default().push((
+                    m.chunklet_index,
+                    m.role,
+                    m.generation,
+                ));
             }
         }
 
@@ -439,6 +426,28 @@ impl Pool {
         })
     }
 
+    /// Choose the replacement chunklets of a rebuild: `desc` with every failed
+    /// member moved to a live, non-draining PD outside its set.
+    fn plan_placement(
+        &self,
+        desc: &LdDescriptor,
+        failed_per_set: &[Vec<usize>],
+        pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
+        draining: &BTreeSet<PdId>,
+    ) -> ChunkletResult<LdDescriptor> {
+        let mut working_free = self.snapshot_working_free(pds_snapshot)?;
+        working_free.retain(|pd, _| !draining.contains(pd));
+        let slack = working_free
+            .keys()
+            .map(|pd| pds_snapshot[pd].total_chunklets() / RUN_SLACK_DIVISOR)
+            .min()
+            .unwrap_or(0) as usize;
+        // On a nearly full pool the slack can use up the only PD a later set may
+        // move to; plain balancing then still finds the placement it always did.
+        plan_replacements(desc, failed_per_set, &working_free, Some(slack))
+            .or_else(|_| plan_replacements(desc, failed_per_set, &working_free, None))
+    }
+
     /// Snapshot per-live-PD free chunklet index lists. Spare-state chunklets
     /// are folded in as well so rebuild can dip into the spare pool when free
     /// is exhausted. Thin wrapper over the shared `collect_free_indices_per_pd`
@@ -518,35 +527,375 @@ impl Pool {
 /// `Used` members and must never be touched. Best-effort: a failed reclaim is
 /// swept up by `reclaim_orphan_migrating` at the next open.
 fn reclaim_uncommitted_shadows(progress: &RebuildProgress, set_committed: &[bool]) {
+    let mut by_pd: BTreeMap<PdId, (&Arc<PhysicalDisk>, Vec<u32>)> = BTreeMap::new();
     for (set_idx, sr) in progress.targets_by_set.iter().enumerate() {
         let Some(sr) = sr else { continue };
         if set_committed.get(set_idx).copied().unwrap_or(false) {
             continue;
         }
         for shadow in &sr.shadows {
-            let idx = shadow.chunklet_index;
-            let _ = shadow.pd.commit_manifest(move |_body, bitmap| {
-                bitmap.set(idx, ChunkletState::Free)?;
-                Ok(())
-            });
+            by_pd
+                .entry(shadow.pd.pd_id())
+                .or_insert_with(|| (&shadow.pd, Vec::new()))
+                .1
+                .push(shadow.chunklet_index);
         }
+    }
+    for (pd, indices) in by_pd.values() {
+        let _ = pd.commit_manifest(|_body, bitmap| {
+            for &idx in indices {
+                bitmap.set(idx, ChunkletState::Free)?;
+            }
+            Ok(())
+        });
     }
 }
 
-/// Pick a live PD that is not in `forbidden` and has at least one free
-/// chunklet in `working_free`. Tie-break by largest free count (most balanced).
-fn pick_replacement_pd(
+/// Place every failed member on a free chunklet of a live PD outside its set.
+/// Returns `desc` with those members rewritten and their generation bumped.
+///
+/// The PD with the most free chunklets takes each member. With `slack`, a
+/// position first tries to stay on the PD that holds its previous row, for as
+/// long as that PD is within `slack` free chunklets of the best one. Free
+/// chunklets are taken lowest index first, so staying extends one descriptor run,
+/// where strict balancing alternates between the eligible PDs and leaves one run
+/// per row. Eligibility is the same either way.
+fn plan_replacements(
+    desc: &LdDescriptor,
+    failed_per_set: &[Vec<usize>],
     working_free: &BTreeMap<PdId, Vec<u32>>,
-    _pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
-    forbidden: &[PdId],
-) -> ChunkletResult<PdId> {
-    let chosen = working_free
+    slack: Option<usize>,
+) -> ChunkletResult<LdDescriptor> {
+    let n_per_set = desc.set_size as usize;
+    let members_per_row = n_per_set * desc.row_size as usize;
+    let mut free: BTreeMap<PdId, VecDeque<u32>> = working_free
         .iter()
-        .filter(|(pd, free)| !forbidden.contains(pd) && !free.is_empty())
-        .max_by_key(|(pd, free)| (free.len(), std::cmp::Reverse(*pd)))
-        .map(|(pd, _)| *pd)
+        .map(|(pd, idxs)| (*pd, idxs.iter().copied().collect()))
+        .collect();
+    let mut new_desc = desc.clone();
+    for (set_idx, failed) in failed_per_set.iter().enumerate() {
+        let base = set_idx * n_per_set;
+        let mut used_pds: Vec<PdId> = (0..n_per_set)
+            .filter(|i| !failed.contains(i))
+            .map(|i| desc.members[base + i].pd)
+            .collect();
+        for &failed_pos in failed {
+            let flat = base + failed_pos;
+            let new_gen = desc.members[flat].generation.wrapping_add(1);
+            // A run needs one generation, so a neighbour with another one is
+            // nothing to extend.
+            let run_pd = flat
+                .checked_sub(members_per_row)
+                .map(|prev| &new_desc.members[prev])
+                .filter(|prev| prev.generation == new_gen)
+                .map(|prev| prev.pd);
+            let target_pd = pick_replacement_pd(&free, &used_pds, run_pd.zip(slack))?;
+            let chunklet_index = free
+                .get_mut(&target_pd)
+                .and_then(|idxs| idxs.pop_front())
+                .expect("pick_replacement_pd returns a PD with a free chunklet");
+            used_pds.push(target_pd);
+            let m = &mut new_desc.members[flat];
+            m.pd = target_pd;
+            m.chunklet_index = chunklet_index;
+            m.generation = new_gen;
+        }
+    }
+    Ok(new_desc)
+}
+
+/// Pick a live PD that is not in `forbidden` and has at least one free
+/// chunklet: the one with the most free chunklets (most balanced), or the PD in
+/// `prefer` while it is at most that many free chunklets behind.
+fn pick_replacement_pd(
+    free: &BTreeMap<PdId, VecDeque<u32>>,
+    forbidden: &[PdId],
+    prefer: Option<(PdId, usize)>,
+) -> ChunkletResult<PdId> {
+    let eligible = || {
+        free.iter()
+            .filter(|(pd, idxs)| !forbidden.contains(pd) && !idxs.is_empty())
+    };
+    let (best, best_free) = eligible()
+        .max_by_key(|(pd, idxs)| (idxs.len(), std::cmp::Reverse(*pd)))
+        .map(|(pd, idxs)| (*pd, idxs.len()))
         .ok_or_else(|| {
             ChunkletError::Config("rebuild: no live PD with a free chunklet outside the set".into())
         })?;
-    Ok(chosen)
+    if let Some((run_pd, slack)) = prefer {
+        if eligible().any(|(pd, idxs)| *pd == run_pd && idxs.len() + slack >= best_free) {
+            return Ok(run_pd);
+        }
+    }
+    Ok(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::RawDevice;
+    use crate::ld::LogicalDisk;
+    use crate::pool::{LdSpec, PoolConfig};
+    use crate::types::{HaDomain, LdMember, CHUNKLET_SIZE, PD_RESERVED_BYTES};
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    fn sparse_pool(dir: &TempDir, pds: usize, chunklets: u64) -> (Arc<Pool>, Vec<PathBuf>) {
+        let paths: Vec<PathBuf> = (0..pds)
+            .map(|i| dir.path().join(format!("pd{i}")))
+            .collect();
+        let size = 2 * PD_RESERVED_BYTES + chunklets * CHUNKLET_SIZE;
+        let raws = paths
+            .iter()
+            .map(|p| RawDevice::open_or_create(p, size).unwrap())
+            .collect();
+        (Pool::create(raws, PoolConfig::default()).unwrap(), paths)
+    }
+
+    fn reopen(paths: &[PathBuf]) -> Arc<Pool> {
+        Pool::open(crate::pool::open_paths(paths).unwrap()).unwrap()
+    }
+
+    fn live_pds(pool: &Pool) -> BTreeMap<PdId, Arc<PhysicalDisk>> {
+        let s = pool.state.read();
+        s.pds
+            .iter()
+            .filter(|(id, _)| s.pd_health.get(id) != Some(&PdHealth::Failed))
+            .map(|(id, pd)| (*id, pd.clone()))
+            .collect()
+    }
+
+    /// Free (incl. spare) chunklets of the fullest and the emptiest live PD.
+    fn free_range(pool: &Pool) -> (usize, usize) {
+        let free = pool.snapshot_working_free(&live_pds(pool)).unwrap();
+        let counts = || free.values().map(|v| v.len());
+        (counts().min().unwrap(), counts().max().unwrap())
+    }
+
+    /// Fail `victim` and run a rebuild of `ld_id` minus the 1 GiB copy per set:
+    /// the real plan, then the real manifest commit after every 200th set.
+    fn fail_and_replace(pool: &Pool, ld_id: LdId, victim: PdId, compact: bool) -> LdDescriptor {
+        pool.mark_pd_failed(victim).unwrap();
+        let pds = live_pds(pool);
+        let desc = pool.find_ld(ld_id).unwrap();
+        let n = desc.set_size as usize;
+        let failed: Vec<Vec<usize>> = desc
+            .members
+            .chunks(n)
+            .map(|set| (0..n).filter(|&i| set[i].pd == victim).collect())
+            .collect();
+        let new_desc = if compact {
+            pool.plan_placement(&desc, &failed, &pds, &BTreeSet::new())
+        } else {
+            let free = pool.snapshot_working_free(&pds).unwrap();
+            plan_replacements(&desc, &failed, &free, None)
+        }
+        .unwrap();
+
+        let mut committed = desc.clone();
+        let mut alloc: BTreeMap<PdId, Vec<(u32, LdRole, u8)>> = BTreeMap::new();
+        for (set_idx, failed) in failed.iter().enumerate() {
+            for &pos in failed {
+                let m = new_desc.members[set_idx * n + pos];
+                committed.members[set_idx * n + pos] = m;
+                alloc
+                    .entry(m.pd)
+                    .or_default()
+                    .push((m.chunklet_index, m.role, m.generation));
+            }
+            if set_idx % 200 == 199 || set_idx + 1 == new_desc.members.len() / n {
+                pool.commit_rebuild(&committed, &alloc, &BTreeMap::new(), &pds)
+                    .unwrap();
+                alloc.clear();
+            }
+        }
+        assert_eq!(committed, new_desc);
+        new_desc
+    }
+
+    fn assert_legal(desc: &LdDescriptor, dead: &[PdId]) {
+        let mut seen = BTreeSet::new();
+        for (set_idx, set) in desc.members.chunks(desc.set_size as usize).enumerate() {
+            let pds: BTreeSet<PdId> = set.iter().map(|m| m.pd).collect();
+            assert_eq!(pds.len(), set.len(), "set {set_idx} repeats a PD");
+            for m in set {
+                assert!(!dead.contains(&m.pd), "set {set_idx} is still on a dead PD");
+                assert!(seen.insert((m.pd, m.chunklet_index)), "{m:?} placed twice");
+            }
+        }
+    }
+
+    #[test]
+    fn aborted_rebuild_frees_its_shadows_in_one_commit_per_pd() {
+        let dir = TempDir::new().unwrap();
+        let (pool, _paths) = sparse_pool(&dir, 2, 16);
+        let pds: Vec<_> = live_pds(&pool).into_values().collect();
+        for pd in &pds {
+            pd.commit_manifest(|_, bitmap| {
+                (4..8).try_for_each(|idx| bitmap.set(idx, ChunkletState::Migrating))
+            })
+            .unwrap();
+        }
+        // Set `s` shadows chunklet `4 + s` on both PDs; set 1 needs no rebuild.
+        let targets_by_set = (0..4u32)
+            .map(|set| {
+                (set != 1).then(|| SetRebuild {
+                    cursor: AtomicU64::new(0),
+                    shadows: pds
+                        .iter()
+                        .enumerate()
+                        .map(|(pos_in_set, pd)| ShadowTarget {
+                            pos_in_set,
+                            pd: pd.clone(),
+                            chunklet_index: 4 + set,
+                            copy_source: None,
+                        })
+                        .collect(),
+                })
+            })
+            .collect();
+        let progress = RebuildProgress {
+            targets_by_set,
+            aborted: AtomicBool::new(true),
+        };
+        let gens: Vec<u64> = pds.iter().map(|pd| pd.manifest_gen()).collect();
+
+        reclaim_uncommitted_shadows(&progress, &[true, false, false, false]);
+
+        for (pd, gen) in pds.iter().zip(gens) {
+            let states: Vec<_> = (4..8).map(|i| pd.chunklet_state(i).unwrap()).collect();
+            use ChunkletState::{Free, Migrating};
+            assert_eq!(states, [Migrating, Migrating, Free, Free]);
+            assert_eq!(pd.manifest_gen(), gen + 1);
+        }
+    }
+
+    /// Two PD failures in a row on a 10-PD pool with a RAID6 6+2 LD of thousands
+    /// of rows. Strict balancing drives the descriptor past 64 KiB, which must
+    /// still commit; the shipped placement keeps it tiny at the same balance.
+    #[test]
+    fn two_pd_failures_on_an_ld_of_thousands_of_rows() {
+        const PD_CHUNKLETS: u64 = 7_700;
+        let slack = (PD_CHUNKLETS / RUN_SLACK_DIVISOR as u64) as usize;
+        let mut strict_spread = Vec::new();
+        for compact in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let (pool, paths) = sparse_pool(&dir, 10, PD_CHUNKLETS);
+            let ld_id = pool.create_ld(LdSpec::raid6(6, 1, 7_000, 0)).unwrap();
+            assert_eq!(free_range(&pool), (2_100, 2_100));
+
+            let mut dead = Vec::new();
+            for failure in 0..2 {
+                let victim = *live_pds(&pool).keys().next().unwrap();
+                dead.push(victim);
+                let desc = fail_and_replace(&pool, ld_id, victim, compact);
+                assert_legal(&desc, &dead);
+                let (least, most) = free_range(&pool);
+                let len = desc.encoded_len();
+                if compact {
+                    assert!(len < 16 * 1024, "failure {failure}: {len} B");
+                    assert!(
+                        most - least <= strict_spread[failure] + 2 * slack,
+                        "failure {failure}: free {least}..{most}, strict balancing \
+                         spreads {}",
+                        strict_spread[failure]
+                    );
+                } else {
+                    assert!(len > 64 * 1024, "failure {failure}: {len} B");
+                    strict_spread.push(most - least);
+                }
+            }
+
+            let want = pool.find_ld(ld_id).unwrap();
+            drop(pool);
+            let pool = reopen(&paths);
+            assert_eq!(pool.find_ld(ld_id).unwrap(), want);
+            assert_eq!(pool.last_reconciliation_count(), 0);
+        }
+    }
+
+    /// The whole online rebuild, data included, on an LD whose descriptor is far
+    /// past 64 KiB. Only two sets touch the PDs that fail, so it stays short.
+    #[test]
+    fn online_rebuild_of_a_fragmented_ld_across_two_failures() {
+        const ROWS: usize = 3_000;
+        let dir = TempDir::new().unwrap();
+        let (pool, paths) = sparse_pool(&dir, 10, 3_600);
+        let ids: Vec<PdId> = pool.list_pds().iter().map(|i| i.pd_id).collect();
+        let (first, second) = (ids[8], ids[9]);
+        // Neighbouring rows swap their chunklets, which breaks a run every 2 rows.
+        let mut members: Vec<LdMember> = (0..ROWS * 8)
+            .map(|flat| LdMember {
+                pd: ids[flat % 8],
+                chunklet_index: 200 + ((flat / 8) as u32 ^ 1),
+                role: match flat % 8 {
+                    6 => LdRole::ParityP,
+                    7 => LdRole::ParityQ,
+                    _ => LdRole::Data,
+                },
+                generation: 0,
+            })
+            .collect();
+        members[5 * 8 + 2].pd = first;
+        members[(ROWS - 1) * 8 + 4].pd = second;
+        let desc = LdDescriptor {
+            id: LdId::new_v4(),
+            raid_level: RaidLevel::Raid6,
+            set_size: 8,
+            row_size: 1,
+            num_rows: ROWS as u16,
+            strip_size_log2: 0,
+            ha_domain: HaDomain::Pd,
+            members,
+        };
+        assert!(desc.encoded_len() > 4 * 64 * 1024);
+        let mut alloc: BTreeMap<PdId, Vec<(u32, LdRole, u8)>> = BTreeMap::new();
+        for m in &desc.members {
+            alloc
+                .entry(m.pd)
+                .or_default()
+                .push((m.chunklet_index, m.role, 0));
+        }
+        pool.commit_rebuild(&desc, &alloc, &BTreeMap::new(), &live_pds(&pool))
+            .unwrap();
+        drop(pool);
+
+        let pool = reopen(&paths);
+        let set_bytes = desc.capacity_bytes().unwrap() / ROWS as u64;
+        let payload = |set: u64| -> Vec<u8> {
+            (0..256 * 1024u64)
+                .map(|i| ((i * 13 + set * 7 + i / 4096) % 251) as u8)
+                .collect()
+        };
+        let sets = [0, 5, ROWS as u64 - 1];
+        let ld = pool.open_ld(desc.id).unwrap();
+        for set in sets {
+            ld.write_at(set * set_bytes, &payload(set)).unwrap();
+        }
+        let check = |ld: &dyn LogicalDisk, what: &str| {
+            for set in sets {
+                let mut got = vec![0u8; payload(set).len()];
+                ld.read_at(set * set_bytes, &mut got).unwrap();
+                assert!(got == payload(set), "{what}: set {set} differs");
+            }
+        };
+
+        let mut dead = Vec::new();
+        for (victim, lost) in [(first, 1), (second, 2)] {
+            dead.push(victim);
+            pool.mark_pd_failed(victim).unwrap();
+            check(&*pool.open_ld(desc.id).unwrap(), "degraded");
+            let report = pool.rebuild_ld(desc.id).unwrap();
+            // The first rebuild moves its member to the emptiest PD: `second`.
+            assert_eq!(report.rebuilt_members, lost);
+            assert_legal(&pool.find_ld(desc.id).unwrap(), &dead);
+            check(&*pool.open_ld(desc.id).unwrap(), "rebuilt");
+        }
+
+        let want = pool.find_ld(desc.id).unwrap();
+        drop((ld, pool));
+        let pool = reopen(&paths);
+        assert_eq!(pool.find_ld(desc.id).unwrap(), want);
+        check(&*pool.open_ld(desc.id).unwrap(), "reopened");
+    }
 }

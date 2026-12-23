@@ -14,9 +14,9 @@ use onyx_chunklet::io::{AlignedBuf, RawDevice};
 use onyx_chunklet::pool::LdSpec;
 use onyx_chunklet::types::{
     ChunkletState, BITMAP_SLOT_A_OFFSET, BITMAP_SLOT_BYTES, BITMAP_SLOT_B_OFFSET, BLOCK_SIZE,
-    PD_RESERVED_BYTES, SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET,
+    PD_RESERVED_BYTES, SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET, SUPERBLOCK_VERSION,
 };
-use onyx_chunklet::{Pool, PoolConfig};
+use onyx_chunklet::{ops, Pool, PoolConfig};
 use tempfile::TempDir;
 
 const PD_SIZE: u64 = 4 * 1024 * 1024 * 1024;
@@ -94,6 +94,99 @@ fn fails_when_all_four_slots_dead() {
         .err()
         .expect("expected open to fail");
     assert!(format!("{}", err).contains("no valid superblock"));
+}
+
+/// Restamp every superblock slot on `path` as format `version`, CRC included,
+/// so that only the version tells it apart from a current one.
+fn restamp_version(path: &PathBuf, version: u32) {
+    let raw = RawDevice::open(path).unwrap();
+    let tail_base = PD_SIZE - PD_RESERVED_BYTES;
+    for offset in [
+        SUPERBLOCK_SLOT_A_OFFSET,
+        SUPERBLOCK_SLOT_B_OFFSET,
+        tail_base + SUPERBLOCK_SLOT_A_OFFSET,
+        tail_base + SUPERBLOCK_SLOT_B_OFFSET,
+    ] {
+        let mut slot = vec![0u8; SLOT_BYTES];
+        raw.read_at(&mut slot, offset).unwrap();
+        slot[8..12].copy_from_slice(&version.to_le_bytes());
+        let body_len = u32::from_le_bytes(slot[56..60].try_into().unwrap()) as usize;
+        let crc_pos = 64 + body_len;
+        let crc = crc32c::crc32c(&slot[..crc_pos]);
+        slot[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+        raw.write_at(&slot, offset).unwrap();
+    }
+    raw.sync().unwrap();
+}
+
+/// A pool written by the previous format must be refused by name, not reported
+/// as a blank disk (which invites `admit` / `init` over live data).
+#[test]
+fn previous_superblock_version_is_refused_with_a_clear_message() {
+    let dir = TempDir::new().unwrap();
+    let paths = make_pool(&dir, &["pd0", "pd1", "pd2"]);
+    let current = make_pool(&dir, &["new0", "new1", "new2"]);
+    for p in &paths {
+        restamp_version(p, SUPERBLOCK_VERSION - 1);
+    }
+    let expect_refusal = |what: &str, err: String| {
+        assert!(
+            err.contains(&format!("superblock version {}", SUPERBLOCK_VERSION - 1))
+                && err.contains("recreate the pool"),
+            "{what}: {err}"
+        );
+    };
+
+    expect_refusal(
+        "open",
+        Pool::open(open_paths(&paths)).err().unwrap().to_string(),
+    );
+    expect_refusal(
+        "open_with_missing",
+        Pool::open_with_missing(open_paths(&paths[..2]))
+            .err()
+            .unwrap()
+            .to_string(),
+    );
+    expect_refusal(
+        "device selection",
+        ops::open_available_pool_devices(&paths)
+            .err()
+            .unwrap()
+            .to_string(),
+    );
+    for probe in ops::probe_devices(&paths) {
+        assert_eq!(probe.pool_id, None);
+        expect_refusal("probe", probe.error.unwrap());
+    }
+    let pool = Pool::open(open_paths(&current)).unwrap();
+    expect_refusal(
+        "reintegrate",
+        pool.reintegrate_wipe(RawDevice::open(&paths[0]).unwrap())
+            .err()
+            .unwrap()
+            .to_string(),
+    );
+    drop(pool);
+
+    // One stale disk among the current pool's disks is skipped, not fatal.
+    let mut mixed = current.clone();
+    mixed.push(paths[0].clone());
+    let (raws, probes, _) = ops::open_available_pool_devices(&mixed).unwrap();
+    assert_eq!(raws.len(), 3);
+    expect_refusal("stale disk probe", probes[3].error.clone().unwrap());
+
+    // One readable slot of the current version is still enough to open a PD.
+    let one = make_pool(&dir, &["solo"]);
+    let mut stale = vec![0u8; SLOT_BYTES];
+    RawDevice::open(&paths[0])
+        .unwrap()
+        .read_at(&mut stale, SUPERBLOCK_SLOT_A_OFFSET)
+        .unwrap();
+    let raw = RawDevice::open(&one[0]).unwrap();
+    raw.write_at(&stale, SUPERBLOCK_SLOT_A_OFFSET).unwrap();
+    drop(raw);
+    assert_eq!(Pool::open(open_paths(&one)).unwrap().pd_count(), 1);
 }
 
 #[test]

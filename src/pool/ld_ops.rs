@@ -620,8 +620,6 @@ impl Pool {
         new_desc.num_rows = new_num_rows;
         new_desc.members.extend(plan.members);
 
-        // `next.encode()` enforces the descriptor's u16 size limit and
-        // returns ChunkletError::Format on overflow.
         let mut next = ld_list_snapshot;
         next.upsert(new_desc.clone());
         let new_ld_bytes = next.encode()?;

@@ -107,6 +107,10 @@ pub(crate) struct PoolState {
     /// have no entry here.
     pub pds: BTreeMap<PdId, Arc<PhysicalDisk>>,
     pub pd_seq_to_id: BTreeMap<u32, PdId>,
+    /// Authoritative PD list, missing and failed PDs included. Do not read it
+    /// back from a PD: one that was away or failed can hold an older list, and
+    /// `manifest_gen` counts per PD, so it does not tell which list is newer.
+    pub pd_list: Vec<PoolPdEntry>,
     /// Health status keyed by PdId. Every PD declared in pool's pd_list has
     /// an entry. Set to `Healthy` if the PD is in `pds`, `Failed` otherwise.
     pub pd_health: BTreeMap<PdId, PdHealth>,
@@ -127,6 +131,20 @@ pub(crate) struct PoolState {
     /// Number of Used-but-unreferenced chunklets reclaimed by the most recent
     /// reverse-reconcile (at `Pool::open`) or `Pool::fsck`. 0 when clean.
     pub last_fsck_reclaimed: usize,
+}
+
+impl PoolState {
+    pub(crate) fn set_pd_list(&mut self, list: Vec<PoolPdEntry>) {
+        self.pd_seq_to_id = list.iter().map(|e| (e.pd_seq, e.pd_id)).collect();
+        self.pd_list = list;
+    }
+
+    pub(crate) fn failed_pds(&self) -> BTreeSet<PdId> {
+        self.pd_health
+            .iter()
+            .filter_map(|(id, h)| (*h == PdHealth::Failed).then_some(*id))
+            .collect()
+    }
 }
 
 /// Shared cell holding the in-progress online-rebuild plan for one LD, or
@@ -393,6 +411,7 @@ impl Pool {
                 pd_health: pds.keys().map(|id| (*id, PdHealth::Healthy)).collect(),
                 pds,
                 pd_seq_to_id,
+                pd_list,
                 draining: std::collections::BTreeSet::new(),
                 ld_list: LdList::default(),
                 ld_runtime: BTreeMap::new(),
@@ -556,6 +575,7 @@ impl Pool {
                     .collect(),
                 pds,
                 pd_seq_to_id,
+                pd_list: declared_pd_list,
                 draining: std::collections::BTreeSet::new(),
                 ld_runtime: build_ld_runtime(&ld_list, &suspect_tx, &lock_group_overrides),
                 ld_list,
@@ -702,6 +722,7 @@ impl Pool {
             state: RwLock::new(PoolState {
                 pds,
                 pd_seq_to_id,
+                pd_list: declared_pd_list,
                 pd_health,
                 draining: std::collections::BTreeSet::new(),
                 ld_runtime: build_ld_runtime(&ld_list, &suspect_tx, &lock_group_overrides),
@@ -803,17 +824,13 @@ impl Pool {
 
     /// Returns IDs of all PDs marked as Failed. Empty for a fully healthy pool.
     pub fn failed_pds(&self) -> Vec<PdId> {
-        self.state
-            .read()
-            .pd_health
-            .iter()
-            .filter_map(|(id, h)| (*h == PdHealth::Failed).then_some(*id))
-            .collect()
+        self.state.read().failed_pds().into_iter().collect()
     }
 
     /// Add a new blank PD to the pool. Initializes the PD with the current
     /// pool view, then bumps every existing PD's manifest to include the new
-    /// entry.
+    /// entry. Works on a degraded pool: missing and failed PDs keep their entry,
+    /// and the new PD takes a seq none of them uses.
     pub fn admit(&self, raw: RawDevice, cfg: PoolConfig) -> ChunkletResult<PdId> {
         let _commit = self.manifest_lock.lock();
         // A newly admitted PD becomes a live pool member — lock it too so no
@@ -821,29 +838,20 @@ impl Pool {
         lock_devices_exclusive(std::slice::from_ref(&raw))?;
 
         let new_pd_id = PdId::new_v4();
-        let new_pd_seq;
-        let new_pd_list: Vec<PoolPdEntry>;
-        {
+        let (mut new_pd_list, failed) = {
             let s = self.state.read();
-            new_pd_seq = s.pds.len() as u32;
-            new_pd_list = (0..new_pd_seq)
-                .map(|seq| {
-                    let id = s.pd_seq_to_id[&seq];
-                    PoolPdEntry {
-                        pd_id: id,
-                        pd_seq: seq,
-                        flags: 0,
-                    }
-                })
-                .chain(std::iter::once(PoolPdEntry {
-                    pd_id: new_pd_id,
-                    pd_seq: new_pd_seq,
-                    flags: 0,
-                }))
-                .collect();
-        }
-
-        let new_pd_count = new_pd_list.len() as u32;
+            (s.pd_list.clone(), s.failed_pds())
+        };
+        let new_pd_seq = new_pd_list
+            .iter()
+            .map(|e| e.pd_seq + 1)
+            .max()
+            .unwrap_or(0);
+        new_pd_list.push(PoolPdEntry {
+            pd_id: new_pd_id,
+            pd_seq: new_pd_seq,
+            flags: 0,
+        });
 
         let (current_ld_bytes, current_cpg_bytes) = {
             let s = self.state.read();
@@ -855,7 +863,7 @@ impl Pool {
             self.pool_id,
             new_pd_id,
             new_pd_seq,
-            new_pd_count,
+            new_pd_list.len() as u32,
             new_pd_list.clone(),
             cfg.spare_pct,
             current_ld_bytes,
@@ -867,29 +875,50 @@ impl Pool {
             new_pd.set_backend(existing_pd.backend());
         }
 
-        let existing: Vec<Arc<PhysicalDisk>> = {
-            let s = self.state.read();
-            // Present PDs only — never index `s.pds[id]` for a possibly-missing
-            // declared PD (panics; see `list_pds`). admit commits the new pd_list
-            // to the live members; a missing PD reconciles on its return.
-            s.pd_seq_to_id
-                .values()
-                .filter_map(|id| s.pds.get(id).cloned())
-                .collect()
-        };
-        for pd in &existing {
-            pd.commit_manifest(|body, _bitmap| {
-                body.pd_list = new_pd_list.clone();
-                body.pool_pd_count = new_pd_count;
-                Ok(())
-            })?;
-        }
+        self.commit_pd_list(&new_pd_list, &failed)?;
 
         let mut s = self.state.write();
         s.pds.insert(new_pd_id, new_pd);
-        s.pd_seq_to_id.insert(new_pd_seq, new_pd_id);
+        s.set_pd_list(new_pd_list);
         s.pd_health.insert(new_pd_id, PdHealth::Healthy);
         Ok(new_pd_id)
+    }
+
+    /// Write `list` (with the count and the PD's own seq that follow from it) to
+    /// every attached PD in it. The caller holds `manifest_lock` and publishes
+    /// the list in `PoolState` afterwards.
+    ///
+    /// On the PDs in `best_effort` — the failed ones, which may be dead disks
+    /// still attached — an error is only logged: giving up there would leave the
+    /// healthy PDs with two different lists, and no open accepts two PD counts.
+    pub(crate) fn commit_pd_list(
+        &self,
+        list: &[PoolPdEntry],
+        best_effort: &BTreeSet<PdId>,
+    ) -> ChunkletResult<()> {
+        let pds = self.state.read().pds.clone();
+        for (pd_id, pd) in &pds {
+            let Some(entry) = list.iter().find(|e| e.pd_id == *pd_id) else {
+                continue;
+            };
+            let res = pd.commit_manifest(|body, _bitmap| {
+                body.pd_list = list.to_vec();
+                body.pool_pd_count = list.len() as u32;
+                body.pd_seq_in_pool = entry.pd_seq;
+                Ok(())
+            });
+            if let Err(e) = res {
+                if !best_effort.contains(pd_id) {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    "pd_list commit to failed PD {} did not land ({}); the healthy PDs carry it",
+                    pd_id,
+                    e
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn id(&self) -> PoolId {
@@ -1156,8 +1185,7 @@ fn forward_reconcile_bitmaps(
                 Some(pd) => pd,
                 None => continue, // member's PD missing — Phase-7 quorum repair territory
             };
-            let (_, bitmap, _) = pd.snapshot();
-            let state = match bitmap.get(member.chunklet_index) {
+            let state = match pd.chunklet_state(member.chunklet_index) {
                 Ok(s) => s,
                 Err(_) => continue, // out-of-range index; superblock corrupt? skip silently
             };
@@ -1287,30 +1315,41 @@ pub fn open_paths(paths: &[impl AsRef<Path>]) -> ChunkletResult<Vec<RawDevice>> 
 ///
 /// Locks are taken **before** any superblock read/write; on failure the caller
 /// returns `Err`, dropping the devices/PDs it built so far and releasing every
-/// lock already acquired. Non-blocking, so it never deadlocks with a live
-/// holder — `EWOULDBLOCK` maps straight to `PoolLocked`.
+/// lock already acquired.
+///
+/// udev locks a block device too, shared and for some milliseconds, to probe it
+/// each time somebody closes it after opening it for writing, as the previous
+/// owner of the pool has just done. So a lock that is taken gets [`LOCK_WAIT`]
+/// to go away before the answer is `PoolLocked`.
 fn lock_devices_exclusive(devices: &[RawDevice]) -> ChunkletResult<()> {
     use std::os::fd::AsRawFd;
+    let give_up = std::time::Instant::now() + LOCK_WAIT;
     for dev in devices {
         // SAFETY: `dev` owns a valid open fd for the duration of this call; the
         // fd stays valid afterwards because ownership moves into the PhysicalDisk
         // the pool keeps alive.
-        let ret = unsafe { libc::flock(dev.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if ret != 0 {
+        while unsafe { libc::flock(dev.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let err = std::io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK)) {
+            if !matches!(err.raw_os_error(), Some(libc::EWOULDBLOCK)) {
+                return Err(ChunkletError::Device {
+                    path: dev.path().to_path_buf(),
+                    reason: format!("flock(LOCK_EX|LOCK_NB): {}", err),
+                });
+            }
+            if std::time::Instant::now() >= give_up {
                 return Err(ChunkletError::PoolLocked {
                     path: dev.path().to_path_buf(),
                 });
             }
-            return Err(ChunkletError::Device {
-                path: dev.path().to_path_buf(),
-                reason: format!("flock(LOCK_EX|LOCK_NB): {}", err),
-            });
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
     Ok(())
 }
+
+/// Longer than udev needs for the disks of a pool, short enough to wait for when
+/// another process really has it.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]
 mod tests {
@@ -1628,6 +1667,25 @@ mod tests {
         drop(pool);
         let pool2 = Pool::open(open_paths(&paths).unwrap()).unwrap();
         assert_eq!(pool2.pd_count(), 2);
+    }
+
+    /// udev holds a shared lock for a moment after every close of a disk.
+    #[test]
+    fn open_waits_for_a_short_foreign_lock() {
+        use std::os::fd::AsRawFd;
+        let dir = TempDir::new().unwrap();
+        drop(Pool::create(vec![sparse(&dir, "pd0")], PoolConfig::default()).unwrap());
+        let paths = collect_paths(&dir, &["pd0"]);
+        let probe = std::fs::File::open(&paths[0]).unwrap();
+        // SAFETY: `probe` is open.
+        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH) }, 0);
+        let udev = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(probe);
+        });
+        let pool = Pool::open(open_paths(&paths).unwrap()).unwrap();
+        assert_eq!(pool.pd_count(), 1);
+        udev.join().unwrap();
     }
 
     #[test]

@@ -86,6 +86,19 @@ pub fn slot_len_from_header(bytes: &[u8]) -> ChunkletResult<usize> {
     Ok(encoded_slot_len(body_len))
 }
 
+/// The format version of a slot that is a chunklet superblock but not one this
+/// build reads; `None` for a current slot and for anything without the magic.
+///
+/// Looks only at the magic and version, before any length or CRC: where those
+/// live is itself part of the format.
+pub fn foreign_version(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < SLOT_HEADER_BYTES || &bytes[0..8] != SUPERBLOCK_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    (version != SUPERBLOCK_VERSION).then_some(version)
+}
+
 const PD_LIST_ENTRY_BYTES: usize = 24;
 
 /// In-memory representation of a fully decoded slot.

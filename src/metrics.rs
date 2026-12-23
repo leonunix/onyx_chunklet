@@ -106,18 +106,8 @@ impl Pool {
     pub fn metrics(&self) -> ChunkletResult<PoolMetrics> {
         let s = self.state.read();
         let mut pds = Vec::with_capacity(s.pd_seq_to_id.len());
-        let pd_flags = s
-            .pds
-            .values()
-            .next()
-            .map(|pd| {
-                let (body, _, _) = pd.snapshot();
-                body.pd_list
-                    .into_iter()
-                    .map(|entry| (entry.pd_id, entry.flags))
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
+        let pd_flags: std::collections::BTreeMap<PdId, u32> =
+            s.pd_list.iter().map(|e| (e.pd_id, e.flags)).collect();
 
         for (seq, pd_id) in &s.pd_seq_to_id {
             let health = s.pd_health.get(pd_id).copied().unwrap_or(PdHealth::Failed);
@@ -352,8 +342,7 @@ fn build_ld_metrics(
             drained_members += 1;
         }
         if let Some(pd) = pds.get(&member.pd) {
-            let (_, bitmap, _) = pd.snapshot();
-            if bitmap.get(member.chunklet_index)? == ChunkletState::Bad {
+            if pd.chunklet_state(member.chunklet_index)? == ChunkletState::Bad {
                 bad_members += 1;
             }
         }

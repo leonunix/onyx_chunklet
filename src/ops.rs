@@ -153,10 +153,11 @@ pub fn open_available_pool_devices(
     let mut probes = Vec::with_capacity(paths.len());
     let mut candidates = Vec::with_capacity(paths.len());
     let mut pool_counts: BTreeMap<PoolId, usize> = BTreeMap::new();
+    let mut other_version = None;
     for path in paths {
         match RawDevice::open(path) {
-            Ok(raw) => match probe_pool_id(&raw)? {
-                Some(pool_id) => {
+            Ok(raw) => match probe_pool_id(&raw) {
+                Ok(Some(pool_id)) => {
                     probes.push(DeviceProbe {
                         path: path.display().to_string(),
                         opened: true,
@@ -166,12 +167,21 @@ pub fn open_available_pool_devices(
                     *pool_counts.entry(pool_id).or_insert(0) += 1;
                     candidates.push((pool_id, raw));
                 }
-                None => probes.push(DeviceProbe {
+                Ok(None) => probes.push(DeviceProbe {
                     path: path.display().to_string(),
                     opened: true,
                     pool_id: None,
                     error: Some("no valid pool superblock".into()),
                 }),
+                Err(e) => {
+                    probes.push(DeviceProbe {
+                        path: path.display().to_string(),
+                        opened: true,
+                        pool_id: None,
+                        error: Some(e.to_string()),
+                    });
+                    other_version.get_or_insert(e);
+                }
             },
             Err(e) => probes.push(DeviceProbe {
                 path: path.display().to_string(),
@@ -183,9 +193,9 @@ pub fn open_available_pool_devices(
     }
 
     let Some((pool_id, _)) = pool_counts.iter().max_by_key(|(_, count)| *count) else {
-        return Err(ChunkletError::Config(
-            "no pool devices could be opened".into(),
-        ));
+        return Err(other_version.unwrap_or_else(|| {
+            ChunkletError::Config("no pool devices could be opened".into())
+        }));
     };
     let pool_id = *pool_id;
     let raws = candidates
@@ -294,26 +304,32 @@ pub fn probe_pool_id(raw: &RawDevice) -> ChunkletResult<Option<PoolId>> {
 
 /// Probe a raw device for its pool AND pd identity without claiming or opening
 /// it as a pool member. Returns `None` if no valid superblock is found (a blank
-/// or foreign device). Used by returned-disk reintegration (to match a device
-/// against the pool it belonged to and recover its old `PdId`) and by onyx's
-/// content-addressed device discovery (a PD's on-disk identity, not its
-/// re-enumerated `/dev/nvmeXnY` path, decides pool membership).
+/// or foreign device), and `UnsupportedVersion` if the only superblocks on it are
+/// of another format version — that disk holds a pool, it is not blank.
+///
+/// Used by returned-disk reintegration (to match a device against the pool it
+/// belonged to and recover its old `PdId`) and by onyx's content-addressed
+/// device discovery (a PD's on-disk identity, not its re-enumerated
+/// `/dev/nvmeXnY` path, decides pool membership).
 pub fn probe_pool_and_pd_id(raw: &RawDevice) -> ChunkletResult<Option<(PoolId, PdId)>> {
     if raw.size() < 2 * PD_RESERVED_BYTES {
         return Ok(None);
     }
     let tail_base = raw.size() - PD_RESERVED_BYTES;
+    let mut other_version = None;
     for offset in [
         SUPERBLOCK_SLOT_A_OFFSET,
         SUPERBLOCK_SLOT_B_OFFSET,
         tail_base + SUPERBLOCK_SLOT_A_OFFSET,
         tail_base + SUPERBLOCK_SLOT_B_OFFSET,
     ] {
-        if let Ok(slot) = crate::pd::read_superblock_slot(raw, offset) {
-            return Ok(Some((slot.pool_id, slot.pd_id)));
+        match crate::pd::read_superblock_slot(raw, offset) {
+            Ok(slot) => return Ok(Some((slot.pool_id, slot.pd_id))),
+            Err(e @ ChunkletError::UnsupportedVersion { .. }) => other_version = Some(e),
+            Err(_) => {}
         }
     }
-    Ok(None)
+    other_version.map_or(Ok(None), Err)
 }
 
 fn probe_device(path: &Path) -> DeviceProbe {

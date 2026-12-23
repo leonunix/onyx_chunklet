@@ -225,9 +225,8 @@ pub(crate) fn resolve_members(
         match pds.get(&m.pd) {
             None => out.push(None),
             Some(pd) => {
-                let (_, bitmap, _) = pd.snapshot();
-                let bad = bitmap
-                    .get(m.chunklet_index)
+                let bad = pd
+                    .chunklet_state(m.chunklet_index)
                     .map(|s| s == crate::types::ChunkletState::Bad)
                     .unwrap_or(false);
                 if bad {

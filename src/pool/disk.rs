@@ -199,7 +199,7 @@ impl Pool {
 
     fn set_pd_failed_flag(&self, pd_id: PdId, failed: bool) -> ChunkletResult<()> {
         let _commit = self.manifest_lock.lock();
-        let (pds, affected) = {
+        let (mut pd_list, affected, mut best_effort) = {
             let s = self.state.read();
             let known = s.pd_seq_to_id.values().any(|id| *id == pd_id);
             if !known {
@@ -227,49 +227,35 @@ impl Pool {
                 })
                 .collect::<Vec<_>>();
             affected.sort_by_key(|(ld_id, _)| *ld_id);
-            (s.pds.clone(), affected)
+            (s.pd_list.clone(), affected, s.failed_pds())
         };
         let _io_guards = affected
             .iter()
             .map(|(_, runtime)| runtime.io_lock.write())
             .collect::<Vec<_>>();
-        for (id, pd) in pds.iter() {
-            let res = pd.commit_manifest(|body, _bitmap| {
-                let entry = body
-                    .pd_list
-                    .iter_mut()
-                    .find(|entry| entry.pd_id == pd_id)
-                    .ok_or_else(|| {
-                        ChunkletError::Invariant(format!("PD {} missing from pd_list", pd_id))
-                    })?;
+        for entry in &mut pd_list {
+            if entry.pd_id == pd_id {
                 if failed {
                     entry.flags |= pool_pd_flags::FAILED;
                 } else {
                     entry.flags &= !pool_pd_flags::FAILED;
                 }
-                Ok(())
-            });
-            // When *failing* a PD, the target's own device may be physically
-            // gone (disk pulled) — its superblock write EIOs. The FAILED flag
-            // recorded on the SURVIVING PDs is the authoritative record a later
-            // `open`/`open_with_missing` reads, so tolerate the target's own
-            // commit failing and keep going. Any OTHER PD failing to commit is
-            // a real cross-PD error we must surface. Clearing a failed mark
-            // (`failed == false`) still requires every commit to land.
-            if let Err(e) = res {
-                if failed && *id == pd_id {
-                    tracing::warn!(
-                        "mark_pd_failed: commit to target PD {} failed ({}); \
-                         relying on surviving PDs' FAILED flag",
-                        pd_id,
-                        e
-                    );
-                } else {
-                    return Err(e);
-                }
             }
         }
-        self.state.write().pd_health.insert(
+        // When *failing* a PD, the target's own device may be physically gone
+        // (disk pulled) — its superblock write EIOs. The FAILED flag recorded on
+        // the healthy PDs is the authoritative record a later `open` /
+        // `open_with_missing` reads. Clearing a failed mark still requires the
+        // target's own commit to land.
+        if failed {
+            best_effort.insert(pd_id);
+        } else {
+            best_effort.remove(&pd_id);
+        }
+        self.commit_pd_list(&pd_list, &best_effort)?;
+        let mut s = self.state.write();
+        s.set_pd_list(pd_list);
+        s.pd_health.insert(
             pd_id,
             if failed {
                 PdHealth::Failed
@@ -277,6 +263,7 @@ impl Pool {
                 PdHealth::Healthy
             },
         );
+        drop(s);
         for (_, runtime) in &affected {
             runtime.bump();
         }
@@ -286,4 +273,81 @@ impl Pool {
 
 fn spare_count(total: u32, spare_pct: u8) -> u32 {
     (((total as u64) * (spare_pct as u64) + 99) / 100) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::RawDevice;
+    use crate::pool::{open_paths, PoolConfig};
+    use crate::superblock::PoolPdEntry;
+    use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    const PD_SIZE: u64 = 4 << 30;
+
+    /// A pulled disk stays attached and every write to it fails. The pd_list
+    /// updates that follow must still reach all the healthy PDs.
+    #[test]
+    fn pd_list_updates_get_past_a_dead_attached_pd() {
+        let dir = TempDir::new().unwrap();
+        let path = |i: usize| dir.path().join(format!("pd{i}"));
+        let open = |i: usize| RawDevice::open_or_create(&path(i), PD_SIZE).unwrap();
+        let pool = Pool::create((0..6).map(open).collect(), PoolConfig::default()).unwrap();
+        // The lowest PdId is the PD that any map iteration reaches first.
+        let ids: Vec<PdId> = pool.state.read().pds.keys().copied().collect();
+        let dead = pool.pd(ids[0]).unwrap();
+        let dead_seq = dead.info().pd_seq_in_pool;
+        let read_only = std::fs::File::open(path(dead_seq as usize)).unwrap();
+        // SAFETY: both descriptors are open, and `dead` owns the replaced one.
+        assert!(unsafe { libc::dup2(read_only.as_raw_fd(), dead.raw_fd()) } >= 0);
+        let healthy_lists = |pool: &Pool| -> Vec<Vec<PoolPdEntry>> {
+            let s = pool.state.read();
+            s.pds
+                .iter()
+                .filter(|(id, _)| s.pd_health[*id] == PdHealth::Healthy)
+                .map(|(_, pd)| pd.snapshot().0.pd_list)
+                .collect()
+        };
+        let mut want = healthy_lists(&pool)[0].clone();
+        let mut check = |pool: &Pool, healthy: usize, change: &dyn Fn(&mut Vec<PoolPdEntry>)| {
+            change(&mut want);
+            assert_eq!(healthy_lists(pool), vec![want.clone(); healthy]);
+        };
+        let flag = |id: PdId, flag: u32| {
+            move |list: &mut Vec<PoolPdEntry>| {
+                list.iter_mut().find(|e| e.pd_id == id).unwrap().flags |= flag
+            }
+        };
+
+        pool.mark_pd_failed(ids[0]).unwrap();
+        check(&pool, 5, &flag(ids[0], pool_pd_flags::FAILED));
+        let new = pool.admit(open(6), PoolConfig::default()).unwrap();
+        check(&pool, 6, &|list| {
+            list.push(PoolPdEntry {
+                pd_id: new,
+                pd_seq: 6,
+                flags: 0,
+            })
+        });
+        pool.mark_pd_failed(ids[1]).unwrap();
+        check(&pool, 5, &flag(ids[1], pool_pd_flags::FAILED));
+        pool.drain_pd(ids[2]).unwrap();
+        check(&pool, 5, &flag(ids[2], pool_pd_flags::DRAINED));
+        // A failed mark is only cleared once the PD itself can record it.
+        pool.clear_pd_failed(ids[0]).unwrap_err();
+        assert_eq!(pool.pd_health(ids[0]), Some(PdHealth::Failed));
+        drop((dead, pool));
+
+        let paths: Vec<PathBuf> = (0..7).filter(|i| *i != dead_seq as usize).map(path).collect();
+        let pool = Pool::open_with_missing(open_paths(&paths).unwrap()).unwrap();
+        let mut failed = pool.failed_pds();
+        failed.sort();
+        assert_eq!(failed, ids[..2]);
+        assert_eq!(pool.pd_health(new), Some(PdHealth::Healthy));
+        pool.retire_failed_pd(ids[0]).unwrap();
+        drop(pool);
+        Pool::open(open_paths(&paths).unwrap()).unwrap();
+    }
 }

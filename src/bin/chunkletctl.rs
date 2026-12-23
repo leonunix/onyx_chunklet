@@ -96,6 +96,9 @@ enum PoolOp {
         /// Spare percentage to use for the new PD. Default 5.
         #[arg(long, default_value_t = 5)]
         spare_pct: u8,
+        /// Allow opening a degraded pool with missing devices.
+        #[arg(long, default_value_t = false)]
+        allow_missing: bool,
         /// New device to admit.
         device: PathBuf,
     },
@@ -469,10 +472,15 @@ fn run_pool(cmd: PoolCmd) -> ChunkletResult<()> {
         PoolOp::Admit {
             pool: pool_paths,
             spare_pct,
+            allow_missing,
             device,
         } => {
             let raws = open_devices(&pool_paths)?;
-            let pool = Pool::open(raws)?;
+            let pool = if allow_missing {
+                Pool::open_with_missing(raws)?
+            } else {
+                Pool::open(raws)?
+            };
             let new_raw = RawDevice::open_block_device(&device)?;
             let new_id = pool.admit(
                 new_raw,

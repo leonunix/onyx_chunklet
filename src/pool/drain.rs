@@ -114,57 +114,17 @@ impl Pool {
 
     fn persist_drained_flag(&self, pd_id: PdId) -> ChunkletResult<()> {
         let _commit = self.manifest_lock.lock();
-        let pds_snapshot = self.state.read().pds.clone();
-        // Build new pd_list with DRAINED flag set on the target while
-        // preserving any existing flags on the other PDs.
-        let new_pd_list: Vec<crate::superblock::PoolPdEntry> = {
+        let (mut new_pd_list, failed) = {
             let s = self.state.read();
-            let existing_flags = s
-                .pds
-                .values()
-                .next()
-                .map(|pd| {
-                    let (body, _, _) = pd.snapshot();
-                    body.pd_list
-                        .into_iter()
-                        .map(|entry| (entry.pd_id, entry.flags))
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                })
-                .unwrap_or_default();
-            s.pd_seq_to_id
-                .values()
-                .map(|id| {
-                    let mut flags = existing_flags.get(id).copied().unwrap_or(0);
-                    if *id == pd_id {
-                        flags |= pool_pd_flags::DRAINED;
-                    }
-                    crate::superblock::PoolPdEntry {
-                        pd_id: *id,
-                        pd_seq: s
-                            .pds
-                            .get(id)
-                            .map(|p| p.info().pd_seq_in_pool)
-                            .or_else(|| {
-                                // Drained PDs are still in pd_seq_to_id even if
-                                // they no longer hold an Arc<PD>.
-                                s.pd_seq_to_id
-                                    .iter()
-                                    .find_map(|(seq, pid)| (pid == id).then_some(*seq))
-                            })
-                            .unwrap_or(0),
-                        flags,
-                    }
-                })
-                .collect()
+            (s.pd_list.clone(), s.failed_pds())
         };
-
-        for (_pid, pd) in &pds_snapshot {
-            let pdl = new_pd_list.clone();
-            pd.commit_manifest(move |body, _bm| {
-                body.pd_list = pdl;
-                Ok(())
-            })?;
+        for entry in &mut new_pd_list {
+            if entry.pd_id == pd_id {
+                entry.flags |= pool_pd_flags::DRAINED;
+            }
         }
+        self.commit_pd_list(&new_pd_list, &failed)?;
+        self.state.write().set_pd_list(new_pd_list);
         Ok(())
     }
 

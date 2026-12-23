@@ -31,11 +31,11 @@ use crate::bitmap::Bitmap;
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::backend::make_backend;
 use crate::io::{AlignedBuf, IoBackend, IoBackendKind, RawDevice};
-use crate::superblock::{slot_len_from_header, SuperblockBody, SuperblockSlot};
+use crate::superblock::{foreign_version, slot_len_from_header, SuperblockBody, SuperblockSlot};
 use crate::types::{
-    PdId, PoolId, BITMAP_SLOT_A_OFFSET, BITMAP_SLOT_BYTES, BITMAP_SLOT_B_OFFSET, BLOCK_SIZE,
-    CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE, MAX_CHUNKLETS_PER_PD, PD_RESERVED_BYTES,
-    SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET,
+    ChunkletState, PdId, PoolId, BITMAP_SLOT_A_OFFSET, BITMAP_SLOT_BYTES, BITMAP_SLOT_B_OFFSET,
+    BLOCK_SIZE, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE, MAX_CHUNKLETS_PER_PD, PD_RESERVED_BYTES,
+    SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET, SUPERBLOCK_VERSION,
 };
 
 pub struct PhysicalDisk {
@@ -169,17 +169,21 @@ impl PhysicalDisk {
         let mut candidates: Vec<(u64, SuperblockSlot, u8)> = Vec::with_capacity(4);
 
         // Read all 4 superblock slots; collect the valid ones.
+        let mut other_version = None;
         for &(offset, slot_id) in &slot_offsets(pd_size).superblock_slots {
             match read_superblock_slot(&raw, offset) {
                 Ok(slot) => candidates.push((slot.manifest_gen, slot, slot_id)),
+                Err(e @ ChunkletError::UnsupportedVersion { .. }) => other_version = Some(e),
                 Err(_) => continue,
             }
         }
 
         if candidates.is_empty() {
-            return Err(ChunkletError::NoValidSuperblock {
-                path: raw.path().to_path_buf(),
-            });
+            return Err(
+                other_version.unwrap_or_else(|| ChunkletError::NoValidSuperblock {
+                    path: raw.path().to_path_buf(),
+                }),
+            );
         }
 
         // Pick the slot with the highest manifest_gen. Tie-break by slot_id (head A first).
@@ -298,6 +302,12 @@ impl PhysicalDisk {
     pub fn snapshot(&self) -> (SuperblockBody, Bitmap, u64) {
         let s = self.state.read();
         (s.body.clone(), s.bitmap.clone(), s.manifest_gen)
+    }
+
+    /// State of one chunklet. For per-member lookups: `snapshot` clones the whole
+    /// manifest body, whose LD list runs to megabytes on a fragmented pool.
+    pub fn chunklet_state(&self, chunklet_index: u32) -> ChunkletResult<ChunkletState> {
+        self.state.read().bitmap.get(chunklet_index)
     }
 
     /// Apply a manifest mutation atomically. The closure may mutate the body
@@ -602,9 +612,19 @@ const INITIAL_SLOT_READ: usize = 64 * 1024;
 /// Read + decode one superblock slot at `offset`. The slot occupies only the
 /// used, block-aligned prefix of its 32 MiB reserved region, so the read is
 /// sized from the header's advertised body length rather than the full capacity.
+///
+/// A slot of another format version is reported as `UnsupportedVersion`, so
+/// callers can tell an old pool from a blank disk.
 pub fn read_superblock_slot(raw: &RawDevice, offset: u64) -> ChunkletResult<SuperblockSlot> {
     let mut buf = AlignedBuf::new(INITIAL_SLOT_READ)?;
     raw.read_at(buf.as_mut_slice(), offset)?;
+    if let Some(found) = foreign_version(buf.as_slice()) {
+        return Err(ChunkletError::UnsupportedVersion {
+            path: raw.path().to_path_buf(),
+            found,
+            supported: SUPERBLOCK_VERSION,
+        });
+    }
     let needed = slot_len_from_header(buf.as_slice())?;
     if needed <= INITIAL_SLOT_READ {
         SuperblockSlot::decode(buf.as_slice())

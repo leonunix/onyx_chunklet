@@ -1,7 +1,7 @@
 //! LD descriptor encoding (variable-length records embedded in
 //! `SuperblockBody::ld_list_bytes`).
 //!
-//! # Why extent-run encoding (v2)
+//! # Why extent-run encoding (since v2)
 //!
 //! v1 stored every chunklet placement explicitly (24 B/member). The superblock
 //! manifest body is one 4028-byte slot, so an LD was capped at ~178 chunklets
@@ -14,25 +14,28 @@
 //! whose allocator placed each position contiguously needs ONE run per position
 //! → the descriptor is `O(P)`, INDEPENDENT of capacity. A 1 PB RAID6 6+2
 //! (`set_size=8`, `row_size=3`, `num_rows≈58255`, `P=24`) is ~728 B, well inside
-//! the slot. Fragmentation (post-rebuild) adds a few runs per position; the
-//! `descriptor_size` u16 still bounds the whole thing.
+//! the slot. Fragmentation adds runs, up to one per member. The only bound is the
+//! superblock slot (`MAX_BODY_BYTES`, shared by every LD of the pool): 32 MiB
+//! holds ~1.24M single-member runs, i.e. ~1.2 PiB of raw chunklets with not one
+//! of them contiguous.
 //!
-//! # Wire format (per descriptor, v2)
+//! # Wire format (per descriptor, v3)
 //!
 //! ```text
-//! [0..2]    descriptor_size u16 LE   (total bytes incl. header + all positions)
-//! [2..3]    raid_level u8
-//! [3..4]    set_size u8              (members per RAID set; 1 for Plain/Raid0)
-//! [4..6]    row_size u16 LE          (sets per stripe row)
-//! [6..8]    num_rows u16 LE          (rows; for Plain == chunklet count)
-//! [8..9]    strip_size_log2 u8
-//! [9..10]   ha_domain u8             (0 = Pd)
-//! [10..11]  format_tag u8 = 2        (extent encoding)
-//! [11..12]  reserved
-//! [12..28]  ld_uuid (16 bytes)
-//! [28..32]  position_count u32 LE    (= set_size * row_size)
-//! [32..]    per position p in 0..P:
-//!             [0..2]  run_count u16 LE
+//! [0..4]    descriptor_size u32 LE   (total bytes incl. header + all positions)
+//! [4..5]    raid_level u8
+//! [5..6]    set_size u8              (members per RAID set; 1 for Plain/Raid0)
+//! [6..8]    row_size u16 LE          (sets per stripe row)
+//! [8..10]   num_rows u16 LE          (rows; for Plain == chunklet count)
+//! [10..11]  format_tag u8 = 3        (same offset as in v2, so a v2 descriptor
+//!                                     is recognised, not misparsed)
+//! [11..12]  strip_size_log2 u8
+//! [12..13]  ha_domain u8             (0 = Pd)
+//! [13..16]  reserved
+//! [16..32]  ld_uuid (16 bytes)
+//! [32..36]  position_count u32 LE    (= set_size * row_size)
+//! [36..]    per position p in 0..P:
+//!             [0..2]  run_count u16 LE         (<= num_rows, so u16 cannot overflow)
 //!             [2..]   runs[run_count], 27 bytes each:
 //!                       [0..16]  pd_id
 //!                       [16..20] base_chunklet_index u32 LE  (idx at run's first row)
@@ -52,13 +55,14 @@
 use std::convert::TryInto;
 
 use crate::error::{ChunkletError, ChunkletResult};
+use crate::superblock::MAX_BODY_BYTES;
 use crate::types::{
     HaDomain, LdId, LdMember, LdRole, PdId, RaidLevel, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE,
 };
 
-const DESC_HEADER_BYTES: usize = 32;
+const DESC_HEADER_BYTES: usize = 36;
 const RUN_BYTES: usize = 27;
-const DESC_FORMAT_EXTENT: u8 = 2;
+const DESC_FORMAT_EXTENT: u8 = 3;
 const CHUNKLET_USER_BYTES: u64 = CHUNKLET_SIZE - CHUNKLET_HEADER_BYTES;
 
 /// One RLE extent for a single member position, covering `row_span` consecutive
@@ -206,25 +210,24 @@ impl LdDescriptor {
         }
         let runs = self.position_runs();
         let total = DESC_HEADER_BYTES + runs.iter().map(|r| 2 + r.len() * RUN_BYTES).sum::<usize>();
-        if total > u16::MAX as usize {
+        if total > MAX_BODY_BYTES {
             return Err(ChunkletError::Format(format!(
-                "LD descriptor too large: {} bytes (fragmentation exceeds slot; \
-                 out-of-line manifest spill not yet implemented)",
-                total
+                "LD descriptor too large: {} bytes, a superblock slot holds {}",
+                total, MAX_BODY_BYTES
             )));
         }
         let mut out = vec![0u8; total];
-        out[0..2].copy_from_slice(&(total as u16).to_le_bytes());
-        out[2] = self.raid_level as u8;
-        out[3] = self.set_size;
-        out[4..6].copy_from_slice(&self.row_size.to_le_bytes());
-        out[6..8].copy_from_slice(&self.num_rows.to_le_bytes());
-        out[8] = self.strip_size_log2;
-        out[9] = self.ha_domain as u8;
+        out[0..4].copy_from_slice(&(total as u32).to_le_bytes());
+        out[4] = self.raid_level as u8;
+        out[5] = self.set_size;
+        out[6..8].copy_from_slice(&self.row_size.to_le_bytes());
+        out[8..10].copy_from_slice(&self.num_rows.to_le_bytes());
         out[10] = DESC_FORMAT_EXTENT;
-        // [11..12] reserved.
-        out[12..28].copy_from_slice(&self.id.to_bytes());
-        out[28..32].copy_from_slice(&(p_count as u32).to_le_bytes());
+        out[11] = self.strip_size_log2;
+        out[12] = self.ha_domain as u8;
+        // [13..16] reserved.
+        out[16..32].copy_from_slice(&self.id.to_bytes());
+        out[32..36].copy_from_slice(&(p_count as u32).to_le_bytes());
 
         let mut off = DESC_HEADER_BYTES;
         for pos_runs in &runs {
@@ -254,7 +257,15 @@ impl LdDescriptor {
                 bytes.len()
             )));
         }
-        let total = u16::from_le_bytes(bytes[0..2].try_into().unwrap()) as usize;
+        let format_tag = bytes[10];
+        if format_tag != DESC_FORMAT_EXTENT {
+            return Err(ChunkletError::Format(format!(
+                "ld descriptor format_tag {} != {}; pool was written by another \
+                 manifest format — recreate the pool",
+                format_tag, DESC_FORMAT_EXTENT
+            )));
+        }
+        let total = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
         if total < DESC_HEADER_BYTES || total > bytes.len() {
             return Err(ChunkletError::Format(format!(
                 "ld descriptor size {} out of range [{}, {}]",
@@ -263,22 +274,14 @@ impl LdDescriptor {
                 bytes.len()
             )));
         }
-        let raid_level = RaidLevel::from_u8(bytes[2])?;
-        let set_size = bytes[3];
-        let row_size = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-        let num_rows = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
-        let strip_size_log2 = bytes[8];
-        let ha_domain = HaDomain::from_u8(bytes[9])?;
-        let format_tag = bytes[10];
-        if format_tag != DESC_FORMAT_EXTENT {
-            return Err(ChunkletError::Format(format!(
-                "ld descriptor format_tag {} != {} (v2 extent); pool predates the \
-                 extent manifest — recreate the pool",
-                format_tag, DESC_FORMAT_EXTENT
-            )));
-        }
-        let id = LdId::from_bytes(bytes[12..28].try_into().unwrap());
-        let position_count = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let raid_level = RaidLevel::from_u8(bytes[4])?;
+        let set_size = bytes[5];
+        let row_size = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+        let num_rows = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let strip_size_log2 = bytes[11];
+        let ha_domain = HaDomain::from_u8(bytes[12])?;
+        let id = LdId::from_bytes(bytes[16..32].try_into().unwrap());
+        let position_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
 
         let p_count = set_size as usize * row_size as usize;
         if position_count != p_count {
@@ -503,7 +506,7 @@ mod tests {
         assert!(LdDescriptor::decode_one(truncated).is_err());
     }
 
-    // ── v2 extent-encoding coverage ──────────────────────────────────────
+    // ── extent-encoding coverage ──────────────────────────────────────
 
     /// Build a descriptor in canonical flat member order. `place(p, row_n)`
     /// returns the (pd, chunklet_index, generation) for member position `p`
@@ -611,6 +614,44 @@ mod tests {
             "fragmentation yields more than 1 run/position: {}",
             runs
         );
+    }
+
+    /// Worst case at the size of a real pool: no two rows of a position are
+    /// contiguous, so every one of the 66,400 members is its own run.
+    #[test]
+    fn descriptor_far_past_64k_round_trips() {
+        let pds: Vec<PdId> = (0..10).map(|_| PdId::new_v4()).collect();
+        let d = build(RaidLevel::Raid6, 8, 1, 8_300, |p, row_n| {
+            (pds[(p + row_n) % 10], (row_n * 8 + p) as u32, 0)
+        });
+        assert_eq!(d.encoded_len(), DESC_HEADER_BYTES + 8 * (2 + 8_300 * RUN_BYTES));
+        assert_eq!(rt(&d), d);
+
+        // The list decoder steps from one descriptor to the next by the length.
+        let list = LdList {
+            lds: vec![sample(3), d, sample(5)],
+        };
+        assert_eq!(LdList::decode(&list.encode().unwrap()).unwrap(), list);
+    }
+
+    /// `run_count` is u16: the most rows an LD can have, none contiguous.
+    #[test]
+    fn a_position_of_65535_single_row_runs_round_trips() {
+        let d = sample(u16::MAX as usize);
+        assert_eq!(d.position_runs()[0].len(), u16::MAX as usize);
+        assert_eq!(rt(&d), d);
+    }
+
+    #[test]
+    fn v2_descriptor_is_refused() {
+        // v2: u16 size at [0..2], format tag 2 at [10], 32-byte header.
+        let mut v2 = sample(1).encode().unwrap();
+        let len = v2.len() as u16;
+        v2[0..2].copy_from_slice(&len.to_le_bytes());
+        v2[2..10].fill(1);
+        v2[10] = 2;
+        let err = LdDescriptor::decode_one(&v2).unwrap_err().to_string();
+        assert!(err.contains("format_tag 2"), "{err}");
     }
 
     #[test]
