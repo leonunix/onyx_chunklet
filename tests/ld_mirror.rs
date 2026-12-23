@@ -2,15 +2,16 @@
 //! pool reopen, and degraded-read sanity (one copy corrupted, the other
 //! still serves data).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use onyx_chunklet::error::{ChunkletError, ChunkletResult};
 use onyx_chunklet::io::{IoBackend, RawDevice, StripRead, StripWrite};
 use onyx_chunklet::pool::LdSpec;
-use onyx_chunklet::types::{ChunkletState, BLOCK_SIZE, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE};
+use onyx_chunklet::types::{ChunkletState, PdId, BLOCK_SIZE, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE};
 use onyx_chunklet::{Pool, PoolConfig};
 use tempfile::TempDir;
 
@@ -49,6 +50,8 @@ fn open_pool(paths: &[PathBuf]) -> Arc<Pool> {
 struct CountingBackend {
     inner: Arc<dyn IoBackend>,
     reads: AtomicUsize,
+    /// The disks each batch read from.
+    disks: Mutex<Vec<BTreeSet<PdId>>>,
 }
 
 impl CountingBackend {
@@ -56,6 +59,7 @@ impl CountingBackend {
         Self {
             inner,
             reads: AtomicUsize::new(0),
+            disks: Mutex::default(),
         }
     }
     fn read_count(&self) -> usize {
@@ -69,6 +73,10 @@ impl IoBackend for CountingBackend {
     }
     fn submit_reads(&self, ops: &mut [StripRead<'_>]) -> Result<(), ChunkletError> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        self.disks
+            .lock()
+            .unwrap()
+            .push(ops.iter().map(|op| op.pd.pd_id()).collect());
         self.inner.submit_reads(ops)
     }
     fn submit_writes_detailed(&self, ops: &[StripWrite<'_>]) -> Vec<ChunkletResult<()>> {
@@ -435,6 +443,30 @@ fn read_at_large_multi_strip_span_one_submit() {
         1,
         "a 256 KiB multi-strip read_at must be one batched submit, not 64"
     );
+}
+
+/// A long read takes every strip of a set from one copy, so the strips are
+/// adjacent on that disk and can be one physical read. The next read takes the
+/// other copy.
+#[test]
+fn long_reads_stay_on_one_copy_and_take_turns() {
+    let dir = TempDir::new().unwrap();
+    let (pool, _) = make_pool(&dir, &["pd0", "pd1", "pd2", "pd3"]);
+    let id = pool.create_ld(LdSpec::mirror(2, 2, 1, 0)).unwrap();
+    let ld = pool.open_ld(id).unwrap();
+    let inner = pool.pd(pool.list_pds()[0].pd_id).unwrap().backend();
+    let counting = Arc::new(CountingBackend::new(inner));
+    for info in pool.list_pds() {
+        pool.pd(info.pd_id).unwrap().set_backend(counting.clone());
+    }
+
+    let mut got = vec![0u8; 256 * 1024];
+    ld.read_at(0, &mut got).unwrap();
+    ld.read_at(0, &mut got).unwrap();
+    let disks = counting.disks.lock().unwrap();
+    assert_eq!(disks.len(), 2);
+    assert_eq!((disks[0].len(), disks[1].len()), (2, 2), "one disk per set");
+    assert!(disks[0].is_disjoint(&disks[1]), "copies must take turns");
 }
 
 /// `read_many_at` with several non-uniform multi-strip ops round-trips,

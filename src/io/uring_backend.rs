@@ -485,12 +485,7 @@ impl IoBackend for UringBackend {
         let degraded = with_ring(|access| match access {
             RingAccess::Degrade => Ok(true),
             RingAccess::Ready(ring) => {
-                let mut start = 0usize;
-                while start < ops.len() {
-                    let end = (start + write_chunk_ops()).min(ops.len());
-                    submit_read_chunk(ring, &mut ops[start..end])?;
-                    start = end;
-                }
+                submit_read_batch(ring, ops)?;
                 Ok(false)
             }
         })?;
@@ -944,58 +939,142 @@ fn coalesced_write_groups(ops: &[StripWrite<'_>]) -> WriteGroups {
     WriteGroups { order, spans }
 }
 
-/// `submit_read_chunk`'s per-call `Vec`s (`io::scratch`), empty at rest. The
-/// pointers in `ptrs` are only meaningful within one call.
+/// `submit_read_batch`'s per-call `Vec`s (`io::scratch`), empty at rest. The
+/// pointers in `ptrs` and `iovecs` are only meaningful within one call.
 #[derive(Default)]
-struct ReadChunkScratch {
+struct ReadBatchScratch {
     targets: Vec<(i32, u64)>,
     bounces: Vec<Option<AlignedBuf>>,
     ptrs: Vec<(*mut u8, u32)>,
+    /// Op indices in device order; each span of `spans` is one physical read.
+    order: Vec<usize>,
+    spans: Vec<ReadSpan>,
+    iovecs: Vec<libc::iovec>,
     entries: Vec<squeue::Entry>,
     successful: Vec<bool>,
 }
 
-impl ReadChunkScratch {
+/// One physical read: `ops` of `order` lie back to back on one disk and are
+/// read into `iovecs`.
+#[derive(Clone, Copy)]
+struct ReadSpan {
+    ops: (u32, u32),
+    iovecs: (u32, u32),
+    bytes: u32,
+}
+
+impl ReadSpan {
+    fn op_range(&self) -> std::ops::Range<usize> {
+        self.ops.0 as usize..self.ops.1 as usize
+    }
+}
+
+impl ReadBatchScratch {
+    const fn new() -> Self {
+        Self {
+            targets: Vec::new(),
+            bounces: Vec::new(),
+            ptrs: Vec::new(),
+            order: Vec::new(),
+            spans: Vec::new(),
+            iovecs: Vec::new(),
+            entries: Vec::new(),
+            successful: Vec::new(),
+        }
+    }
+
     fn clear(&mut self) {
         self.targets.clear();
         self.bounces.clear();
         self.ptrs.clear();
+        self.order.clear();
+        self.spans.clear();
+        self.iovecs.clear();
         self.entries.clear();
         self.successful.clear();
+    }
+
+    /// Merge reads that lie back to back on one disk into one physical read
+    /// each, up to `max_bytes`. An LD with 4 KiB strips cuts a long read into
+    /// one op per strip; the strips of one disk are adjacent there, and only
+    /// scattered in memory.
+    ///
+    /// Reads have no order among themselves, so ops that overlap need no
+    /// special case: they are not adjacent and stay separate.
+    fn merge_adjacent(&mut self, max_bytes: usize) {
+        let targets = &self.targets;
+        self.order.extend(0..targets.len());
+        self.order.sort_unstable_by_key(|&index| targets[index]);
+        let block = BLOCK_SIZE as u32;
+        let mut previous_end = None;
+        for (at, &index) in self.order.iter().enumerate() {
+            let (fd, abs) = targets[index];
+            let (ptr, len) = self.ptrs[index];
+            let aligned = abs.is_multiple_of(BLOCK_SIZE) && len.is_multiple_of(block);
+            let end = aligned.then_some((fd, abs + u64::from(len)));
+            let iovec = libc::iovec {
+                iov_base: ptr.cast(),
+                iov_len: len as usize,
+            };
+            let joined = match self.spans.last_mut() {
+                Some(span)
+                    if aligned
+                        && previous_end == Some((fd, abs))
+                        && span.bytes as usize + len as usize <= max_bytes
+                        && ((span.iovecs.1 - span.iovecs.0) as usize) < MAX_WRITEV_PARTS =>
+                {
+                    span.ops.1 += 1;
+                    span.bytes += len;
+                    let last = self.iovecs.last_mut().expect("a span has an iovec");
+                    if last.iov_base as usize + last.iov_len == ptr as usize {
+                        last.iov_len += len as usize;
+                    } else {
+                        self.iovecs.push(iovec);
+                        span.iovecs.1 += 1;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if !joined {
+                let first = self.iovecs.len() as u32;
+                self.iovecs.push(iovec);
+                self.spans.push(ReadSpan {
+                    ops: (at as u32, at as u32 + 1),
+                    iovecs: (first, first + 1),
+                    bytes: len,
+                });
+            }
+            previous_end = end;
+        }
     }
 }
 
 thread_local! {
-    static READ_CHUNK_SCRATCH: std::cell::Cell<ReadChunkScratch> = const {
-        std::cell::Cell::new(ReadChunkScratch {
-            targets: Vec::new(),
-            bounces: Vec::new(),
-            ptrs: Vec::new(),
-            entries: Vec::new(),
-            successful: Vec::new(),
-        })
-    };
+    static READ_BATCH_SCRATCH: std::cell::Cell<ReadBatchScratch> =
+        const { std::cell::Cell::new(ReadBatchScratch::new()) };
 }
 
-fn submit_read_chunk(ring: &mut IoUring, ops: &mut [StripRead<'_>]) -> ChunkletResult<()> {
+/// Read `ops`, in waves of at most [`write_chunk_ops`] physical reads.
+fn submit_read_batch(ring: &mut IoUring, ops: &mut [StripRead<'_>]) -> ChunkletResult<()> {
     let pooled = crate::io::scratch::submit_scratch_enabled();
     let mut scratch = if pooled {
-        READ_CHUNK_SCRATCH.take()
+        READ_BATCH_SCRATCH.take()
     } else {
-        ReadChunkScratch::default()
+        ReadBatchScratch::default()
     };
-    let result = submit_read_chunk_with(ring, ops, &mut scratch);
+    let result = submit_read_batch_with(ring, ops, &mut scratch);
     if pooled {
         scratch.clear();
-        READ_CHUNK_SCRATCH.set(scratch);
+        READ_BATCH_SCRATCH.set(scratch);
     }
     result
 }
 
-fn submit_read_chunk_with(
+fn submit_read_batch_with(
     ring: &mut IoUring,
     ops: &mut [StripRead<'_>],
-    s: &mut ReadChunkScratch,
+    s: &mut ReadBatchScratch,
 ) -> ChunkletResult<()> {
     s.targets.reserve(ops.len());
     for op in ops.iter() {
@@ -1022,43 +1101,75 @@ fn submit_read_chunk_with(
         }
     }
 
-    s.entries.reserve(ops.len());
-    s.entries.extend((0..ops.len()).map(|i| {
-        let (fd, abs) = s.targets[i];
-        let (ptr, len) = s.ptrs[i];
-        opcode::Read::new(types::Fd(fd), ptr, len)
-            .offset(abs)
-            .build()
-            .user_data(i as u64)
+    // From here on `iovecs` is not resized, so the pointers handed to the
+    // kernel stay valid until each wave has drained.
+    s.merge_adjacent(coalesce_max_bytes());
+    s.successful.resize(ops.len(), false);
+    let wave = write_chunk_ops();
+    let mut first = 0usize;
+    while first < s.spans.len() {
+        let end = (first + wave).min(s.spans.len());
+        submit_read_wave(ring, ops, s, first..end)?;
+        first = end;
+    }
+    Ok(())
+}
+
+/// Submit the physical reads `spans` of `s`, wait for all of them and fill
+/// their ops. The first error is returned once nothing is in flight any more.
+fn submit_read_wave(
+    ring: &mut IoUring,
+    ops: &mut [StripRead<'_>],
+    s: &mut ReadBatchScratch,
+    spans: std::ops::Range<usize>,
+) -> ChunkletResult<()> {
+    let spans = &s.spans[spans];
+    let (order, targets, iovecs) = (&s.order, &s.targets, &s.iovecs);
+    s.entries.clear();
+    s.entries.extend(spans.iter().enumerate().map(|(i, span)| {
+        let (fd, abs) = targets[order[span.ops.0 as usize]];
+        let parts = &iovecs[span.iovecs.0 as usize..span.iovecs.1 as usize];
+        let entry = match parts {
+            [part] => opcode::Read::new(types::Fd(fd), part.iov_base.cast(), span.bytes)
+                .offset(abs)
+                .build(),
+            parts => opcode::Readv::new(types::Fd(fd), parts.as_ptr(), parts.len() as u32)
+                .offset(abs)
+                .build(),
+        };
+        entry.user_data(i as u64)
     }));
     push_batch(ring, &s.entries, "io_uring read")?;
-    let completions = wait_and_drain(ring, ops.len(), "io_uring read");
+    let completions = wait_and_drain(ring, spans.len(), "io_uring read");
     let mut first_err = completions.protocol_error.as_ref().map(|error| {
         ChunkletError::Io(std::io::Error::other(format!(
             "io_uring read completion protocol: {error}"
         )))
     });
-    s.successful.resize(ops.len(), false);
     let successful = &mut s.successful;
     let mut short_indices = Vec::new();
     for (index, result) in completions.results.iter().enumerate() {
         let Some(res) = *result else {
             continue;
         };
+        let span = &spans[index];
+        let members = &order[span.op_range()];
         if res < 0 {
             let errno = -res;
             if first_err.is_none() {
                 first_err = Some(ChunkletError::Io(std::io::Error::from_raw_os_error(errno)));
             }
-        } else if res as u32 == s.ptrs[index].1 {
-            successful[index] = true;
-        } else if is_positive_short(res, s.ptrs[index].1) {
-            short_indices.push(index);
+        } else if res as u32 == span.bytes {
+            for &op in members {
+                successful[op] = true;
+            }
+        } else if is_positive_short(res, span.bytes) {
+            short_indices.extend_from_slice(members);
         } else if first_err.is_none() {
             let reason = if res == 0 { "zero-length" } else { "oversized" };
             first_err = Some(ChunkletError::Io(std::io::Error::other(format!(
-                "io_uring {reason} read completion op_idx={index}: {res} for {} bytes",
-                s.ptrs[index].1
+                "io_uring {reason} read completion op_idx={}: {res} for {} bytes",
+                members[0], span.bytes
             ))));
         }
     }
@@ -1095,11 +1206,12 @@ fn submit_read_chunk_with(
         }
     }
 
-    for (index, (op, bounce)) in ops.iter_mut().zip(bounces.iter()).enumerate() {
+    for &index in spans.iter().flat_map(|span| &order[span.op_range()]) {
         if !successful[index] {
             continue;
         }
-        if let Some(buf) = bounce {
+        if let Some(buf) = &bounces[index] {
+            let op = &mut ops[index];
             op.data.copy_from_slice(&buf.as_slice()[..op.data.len()]);
         }
     }
@@ -1965,7 +2077,7 @@ mod tests {
 
     /// `submit_reads` on one thread with `io::scratch` ON, repeatedly, with
     /// batches that grow then shrink and one destination that is not block
-    /// aligned (forcing the bounce path): the thread-local `ReadChunkScratch`
+    /// aligned (forcing the bounce path): the thread-local `ReadBatchScratch`
     /// must come back empty each call and every byte must match. The switch is
     /// process-global, so this takes the shared lock and restores the value.
     #[test]
@@ -2029,6 +2141,130 @@ mod tests {
             );
         }
         crate::io::set_submit_scratch(previous);
+    }
+
+    /// Strips of a mirror LD arrive in LD order: two disks take turns, each
+    /// disk's strips are adjacent. Every disk gets one physical read, cut at
+    /// the byte limit; a gap, an overlap or an unaligned end starts a new one.
+    #[test]
+    fn adjacent_reads_merge_per_disk_up_to_the_limit() {
+        fn spans(reads: &[(i32, u64, u32)], max: usize) -> Vec<(Vec<usize>, usize, u32)> {
+            let mut s = ReadBatchScratch::default();
+            for (i, &(fd, abs, len)) in reads.iter().enumerate() {
+                s.targets.push((fd, abs));
+                // Scattered in memory: 1 MiB between buffers.
+                s.ptrs.push((((i + 1) << 20) as *mut u8, len));
+            }
+            s.merge_adjacent(max);
+            s.spans
+                .iter()
+                .map(|span| {
+                    let parts = &s.iovecs[span.iovecs.0 as usize..span.iovecs.1 as usize];
+                    let bytes: usize = parts.iter().map(|part| part.iov_len).sum();
+                    assert_eq!(bytes, span.bytes as usize);
+                    (s.order[span.op_range()].to_vec(), parts.len(), span.bytes)
+                })
+                .collect()
+        }
+        let k = 4096u64;
+        let two_disks: Vec<_> = (0..8).map(|i| (3 + (i % 2) as i32, (i / 2) * k, 4096)).collect();
+        assert_eq!(
+            spans(&two_disks, 1 << 20),
+            [(vec![0, 2, 4, 6], 4, 16384), (vec![1, 3, 5, 7], 4, 16384)]
+        );
+        assert_eq!(
+            spans(&two_disks[..], 8192),
+            [
+                (vec![0, 2], 2, 8192),
+                (vec![4, 6], 2, 8192),
+                (vec![1, 3], 2, 8192),
+                (vec![5, 7], 2, 8192)
+            ]
+        );
+        // Gap, then the same block twice, then an end that is not aligned.
+        let odd = [(3, 0, 4096), (3, 8192, 4096), (3, 8192, 4096), (3, 12288, 512), (3, 12800, 4096)];
+        assert_eq!(spans(&odd, 1 << 20).len(), 5);
+        // Buffers that are adjacent as well need one iovec.
+        let mut s = ReadBatchScratch::default();
+        for i in 0..4usize {
+            s.targets.push((3, i as u64 * k));
+            s.ptrs.push(((0x10_0000 + i * 4096) as *mut u8, 4096));
+        }
+        s.merge_adjacent(1 << 20);
+        assert_eq!((s.spans.len(), s.iovecs.len(), s.iovecs[0].iov_len), (1, 1, 16384));
+    }
+
+    /// Random batches (several disks, scattered, repeated and unaligned
+    /// destinations, more physical reads than one wave) return the same bytes
+    /// as one read per op.
+    #[test]
+    fn merged_reads_return_the_bytes_of_separate_reads() {
+        let dir = TempDir::new().unwrap();
+        let backend = match UringBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("io_uring unavailable; skipping merged reads: {error}");
+                return;
+            }
+        };
+        const BLOCKS: usize = 256;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let disks: Vec<_> = (0..3usize)
+            .map(|d| {
+                let pd = test_pd(&dir, &format!("pd{d}"), d as u32, false);
+                let mut data = AlignedBuf::new(BLOCKS * 4096).unwrap();
+                for (i, word) in data.as_mut_slice().chunks_exact_mut(8).enumerate() {
+                    word.copy_from_slice(&((d as u64) << 32 | i as u64).to_le_bytes());
+                }
+                pd.write_chunklet_user(0, 0, data.as_slice()).unwrap();
+                (pd, data)
+            })
+            .collect();
+        for round in 0..60 {
+            // (disk, first block, blocks, misaligned destination)
+            let mut reads: Vec<(usize, usize, usize, bool)> = Vec::new();
+            for _ in 0..1 + next(6) {
+                // A long LD read: strips take turns between two disks.
+                let (first, strips) = (next(BLOCKS / 2), 1 + next(BLOCKS));
+                let start = next(3);
+                for strip in 0..strips {
+                    let block = first + strip / 2;
+                    if block < BLOCKS {
+                        reads.push(((start + strip % 2) % 3, block, 1, next(16) == 0));
+                    }
+                }
+                let block = next(BLOCKS - 8);
+                reads.push((next(3), block, 1 + next(8), next(2) == 0));
+            }
+            let mut buffers: Vec<AlignedBuf> = reads
+                .iter()
+                .map(|&(_, _, blocks, _)| AlignedBuf::new((blocks + 1) * 4096).unwrap())
+                .collect();
+            let mut ops: Vec<StripRead<'_>> = reads
+                .iter()
+                .zip(&mut buffers)
+                .map(|(&(disk, block, blocks, misaligned), buffer)| {
+                    let at = if misaligned { 64 } else { 0 };
+                    StripRead {
+                        pd: disks[disk].0.clone(),
+                        chunklet_index: 0,
+                        in_chunklet_off: block as u64 * 4096,
+                        data: &mut buffer.as_mut_slice()[at..at + blocks * 4096],
+                    }
+                })
+                .collect();
+            backend.submit_reads(&mut ops).unwrap();
+            for (i, (op, &(disk, block, blocks, _))) in ops.iter().zip(&reads).enumerate() {
+                let expected = &disks[disk].1.as_slice()[block * 4096..(block + blocks) * 4096];
+                assert!(op.data == expected, "round {round} op {i} {:?}", reads[i]);
+            }
+        }
     }
 
     #[test]

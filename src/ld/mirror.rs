@@ -31,8 +31,8 @@
 //! # IO
 //!
 //! - `read_at`: walk the IO range, split at strip boundaries; for each
-//!   segment pick one of N copies (round-robin per LD instance via an
-//!   atomic counter) and read.
+//!   call and set pick one of N copies (round-robin via an atomic counter
+//!   per set) and read.
 //! - `write_at`: walk the IO range, split at strip boundaries; for each
 //!   segment fan out a parallel write to every live copy via
 //!   `parallel_strip_writes` (so K copies hit K disks simultaneously).
@@ -428,8 +428,14 @@ impl LdMirror {
     /// A single `&mut [u8]` can't be re-sliced by `range` inside the
     /// `for_each_segment` closure while a moving split cursor also walks it, so
     /// we collect the layout first (immutable) then peel disjoint `&mut`
-    /// sub-slices with `split_at_mut`. The copy for each segment is chosen here
-    /// (round-robin), so the later `parallel_strip_reads` is one batched submit.
+    /// sub-slices with `split_at_mut`. The copy for each segment is chosen here,
+    /// so the later `parallel_strip_reads` is one batched submit.
+    ///
+    /// One call reads all its segments of a set from the same copy: they are
+    /// adjacent on that disk, so the backend turns them into one long read.
+    /// Taking turns between the copies segment by segment would leave a gap
+    /// after each strip and cost one read per strip. The turn goes to the next
+    /// copy with the next call.
     fn carve_reads<'b>(
         &self,
         offset: u64,
@@ -438,8 +444,24 @@ impl LdMirror {
         ctxs: &mut Vec<(usize, usize, usize)>,
     ) -> ChunkletResult<()> {
         let mut layout: Vec<(u64, Arc<PhysicalDisk>, u32, usize, usize, usize, usize)> = Vec::new();
+        // The copy last picked for each set, and the row it belongs to.
+        let mut picked: Vec<Option<(Arc<PhysicalDisk>, u32, usize)>> = Vec::new();
+        let mut picked_row = usize::MAX;
+        let several = buf.len() as u64 > self.strip_bytes;
         self.for_each_segment(offset, buf.len(), |row, set, off_in_c, range| {
-            let (pd, chunklet_index, chosen) = self.pick_read_copy(row, set)?;
+            let (pd, chunklet_index, chosen) = if several {
+                if picked_row != row {
+                    picked.clear();
+                    picked.resize(self.desc.row_size as usize, None);
+                    picked_row = row;
+                }
+                match &picked[set] {
+                    Some(copy) => copy.clone(),
+                    None => picked[set].insert(self.pick_read_copy(row, set)?).clone(),
+                }
+            } else {
+                self.pick_read_copy(row, set)?
+            };
             layout.push((
                 off_in_c,
                 pd,

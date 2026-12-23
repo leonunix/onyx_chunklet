@@ -1,6 +1,6 @@
 //! Per-thread reuse of the read path's short-lived `Vec`s.
 //!
-//! A healthy batched read (`try_read_many_healthy` → `submit_read_chunk` →
+//! A healthy batched read (`try_read_many_healthy` → `submit_read_batch` →
 //! the CQ drain) used to build ~10 `Vec`s per call on the caller's thread:
 //! the carved strips, their reconstruct contexts, the SQE targets / pointers /
 //! entries / bounce slots, the per-wave CQE harvest and the result slots. On
