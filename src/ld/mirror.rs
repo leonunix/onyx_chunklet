@@ -54,7 +54,7 @@ use crate::ld::degrade::{absorb_degraded, is_runtime_read_fault, SuspectMember};
 use crate::ld::descriptor::LdDescriptor;
 use crate::ld::{
     compute_strip_bytes, parallel_strip_reads, resolve_members, submit_strip_writes_detailed,
-    LogicalDisk, ReconstructEngine, StripRead, StripWrite, StripeLockTable,
+    HealthyRead, LogicalDisk, ReconstructEngine, StripRead, StripWrite, StripeLockTable,
 };
 use crate::pd::PhysicalDisk;
 use crate::pool::{new_rebuild_cell, PdHealth, RebuildCell};
@@ -644,6 +644,29 @@ impl LogicalDisk for LdMirror {
             Err(e) if is_runtime_read_fault(&e) => self.reconstruct_reads(&mut reads, &ctxs),
             Err(e) => Err(e),
         }
+    }
+
+    /// One live copy per segment. A copy that faults sends the caller to the
+    /// locked path, which reads the sibling and reports the suspect.
+    fn try_read_many_healthy(&self, ops: &mut [(u64, &mut [u8])]) -> ChunkletResult<HealthyRead> {
+        for (offset, buf) in ops.iter() {
+            self.ensure_aligned(*offset, buf.len())?;
+        }
+        let mut reads: Vec<StripRead> = Vec::with_capacity(ops.len());
+        let mut ctxs: Vec<(usize, usize, usize)> = Vec::with_capacity(ops.len());
+        // Reborrows, so that `ops` can be read again after a bail.
+        for (offset, buf) in ops.iter_mut() {
+            self.carve_reads(*offset, buf, &mut reads, &mut ctxs)?;
+        }
+        match parallel_strip_reads(&mut reads) {
+            Ok(()) => Ok(HealthyRead::Done),
+            Err(e) if is_runtime_read_fault(&e) => Ok(HealthyRead::NeedsLock),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn unlocked_reads_opt_in(&self) -> bool {
+        true
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()> {

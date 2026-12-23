@@ -128,6 +128,15 @@ pub trait LogicalDisk: Send + Sync {
         Ok(HealthyRead::Unsupported)
     }
 
+    /// Whether this LD's healthy reads skip the range lock only after
+    /// [`crate::Pool::set_unlocked_reads`] named it, instead of with the
+    /// process-wide switch. Mirrors: one pool can hold several with different
+    /// callers (onyx: the LV2 ring and the metadb page window), and only the
+    /// embedder knows which of them never reads bytes it is writing.
+    fn unlocked_reads_opt_in(&self) -> bool {
+        false
+    }
+
     /// Write exactly `buf.len()` bytes at `offset`. Same alignment rules.
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()>;
 

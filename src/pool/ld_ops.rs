@@ -26,8 +26,9 @@ use crate::types::{
 use crate::write_path as wp;
 
 /// Process-wide switch: reads on an LD with a healthy-only read path
-/// ([`LogicalDisk::try_read_many_healthy`], RAID6 today) skip the outer range
-/// lock and fall back to it only when a segment needs a reconstruct.
+/// ([`LogicalDisk::try_read_many_healthy`]) skip the outer range lock and fall
+/// back to it only when a segment needs a reconstruct. RAID6 follows this
+/// switch, mirrors are opted in one by one ([`Pool::set_unlocked_reads`]).
 ///
 /// ⚠ Off by default because it drops a guarantee the locked path gives: a read
 /// overlapping a concurrent write to the SAME bytes may see a mix of old and
@@ -67,7 +68,12 @@ impl RuntimeLogicalDisk {
     /// and the caller is done; `false` = take the locked path. Runs under the
     /// caller's `io_lock` read guard like every other IO.
     fn try_read_unlocked(&self, ops: &mut [(u64, &mut [u8])]) -> ChunkletResult<bool> {
-        if !unlocked_healthy_reads_enabled() {
+        let allowed = if self.inner.unlocked_reads_opt_in() {
+            self.runtime.unlocked_reads.load(Ordering::Relaxed)
+        } else {
+            unlocked_healthy_reads_enabled()
+        };
+        if !allowed {
             return Ok(false);
         }
         self.runtime.check_open(self.id(), self.opened_epoch)?;

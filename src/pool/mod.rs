@@ -198,6 +198,8 @@ pub(crate) struct LdRuntime {
     /// and foreground write-forward serialize on the same key). Installed into
     /// the inner LD by `open_ld` via `attach_shared`.
     pub stripe_locks: Arc<StripeLockTable>,
+    /// Healthy reads skip `range_locks` ([`Pool::set_unlocked_reads`]).
+    pub unlocked_reads: AtomicBool,
     pub rebuild: RebuildCell,
     /// Sender end of the pool's fast-isolation channel, handed to each inner LD
     /// via `attach_shared` so an inline-degraded write can report the failed
@@ -218,6 +220,7 @@ impl LdRuntime {
             io_lock: RwLock::new(()),
             range_locks: StripeLockTable::with_group_shift(lock_group_shift),
             stripe_locks: Arc::new(StripeLockTable::with_group_shift(lock_group_shift)),
+            unlocked_reads: AtomicBool::new(false),
             rebuild: new_rebuild_cell(),
             suspect_tx,
             epoch: AtomicU64::new(0),
@@ -799,6 +802,20 @@ impl Pool {
         runtime.range_locks.set_exact(exact);
         runtime.stripe_locks.set_exact(exact);
         Some(was)
+    }
+
+    /// Let healthy reads of a live mirror LD skip its range lock. Returns the
+    /// previous setting, `None` if the pool holds no such LD.
+    ///
+    /// ⚠ Only for an LD whose user never reads bytes it is writing: such a read
+    /// may see a mix of old and new, and two of them may see the copies differ.
+    /// Without it a read waits for any batch write that shares a lock bucket,
+    /// and a batch of a few hundred scattered blocks holds a few hundred of them
+    /// for its whole duration. Parity LDs follow
+    /// [`set_unlocked_healthy_reads`] instead.
+    pub fn set_unlocked_reads(&self, ld_id: LdId, unlocked: bool) -> Option<bool> {
+        let runtime = self.state.read().ld_runtime.get(&ld_id).cloned()?;
+        Some(runtime.unlocked_reads.swap(unlocked, Ordering::Relaxed))
     }
 
     /// Public read accessor for PD health. Phase 5 only ever returns
@@ -1452,6 +1469,73 @@ mod tests {
         assert_eq!(got, payload);
         let after = crate::write_path::stats();
         assert!(after.rt_read_unlocked_fallbacks > before.rt_read_unlocked_fallbacks);
+    }
+
+    /// A RAID10 LD holding 8 blocks of known bytes, and its runtime.
+    fn mirror_with_payload(
+        dir: &TempDir,
+    ) -> (Arc<Pool>, Arc<dyn LogicalDisk>, Arc<LdRuntime>, Vec<u8>) {
+        let names = ["pd0", "pd1", "pd2", "pd3"];
+        let pool = Pool::create(
+            names.iter().map(|n| sparse(dir, n)).collect(),
+            PoolConfig {
+                spare_pct: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = pool.create_ld(ld_ops::LdSpec::mirror(2, 2, 1, 0)).unwrap();
+        let ld = pool.open_ld(id).unwrap();
+        let block = crate::types::BLOCK_SIZE as usize;
+        let payload: Vec<u8> = (0..8 * block).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        ld.write_at(0, &payload).unwrap();
+        let runtime = pool.state.read().ld_runtime.get(&id).cloned().unwrap();
+        (pool, ld, runtime, payload)
+    }
+
+    /// A mirror's reads skip the range lock only when that LD was opted in; the
+    /// process-wide switch does not reach it.
+    #[test]
+    fn mirror_reads_skip_the_range_lock_only_when_opted_in() {
+        let _switch = UNLOCKED_READS_SWITCH.lock();
+        let dir = TempDir::new().unwrap();
+        let (pool, ld, runtime, payload) = mirror_with_payload(&dir);
+        let block = crate::types::BLOCK_SIZE as usize;
+        let want = &payload[block..2 * block];
+        let held = runtime.range_locks.write_key_range(0, 7);
+
+        set_unlocked_healthy_reads(true);
+        let locked = read_block_one(&ld);
+        let early = locked.recv_timeout(Duration::from_millis(200));
+        set_unlocked_healthy_reads(false);
+        assert!(early.is_err(), "a mirror nobody opted in must still wait");
+
+        assert_eq!(pool.set_unlocked_reads(ld.id(), true), Some(false));
+        assert_eq!(
+            read_block_one(&ld)
+                .recv_timeout(Duration::from_secs(5))
+                .expect("an opted-in mirror read must not wait for the writer"),
+            want
+        );
+        drop(held);
+        assert_eq!(locked.recv_timeout(Duration::from_secs(5)).unwrap(), want);
+    }
+
+    /// A copy that faults under an unlocked mirror read: the read goes back to
+    /// the locked path, which returns the sibling's bytes.
+    #[test]
+    fn unlocked_mirror_read_falls_back_to_the_other_copy() {
+        let dir = TempDir::new().unwrap();
+        let (pool, ld, _runtime, payload) = mirror_with_payload(&dir);
+        pool.set_unlocked_reads(ld.id(), true).unwrap();
+        let desc = pool.find_ld(ld.id()).unwrap();
+        pool.pd(desc.members[0].pd).unwrap().set_read_faulting(true);
+        // Two reads, so that one of them starts with the faulting copy.
+        for _ in 0..2 {
+            let mut got = vec![0u8; payload.len()];
+            ld.read_at(0, &mut got).unwrap();
+            assert_eq!(got, payload);
+        }
     }
 
     fn sparse(dir: &TempDir, name: &str) -> RawDevice {
