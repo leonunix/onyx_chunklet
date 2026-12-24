@@ -969,31 +969,28 @@ fn raid6_read_eio_one_data_reconstructs_and_suspects() {
     assert_eq!(ev.pd_id, target);
 }
 
-/// RAID6 over budget: reading data 0 whose member faults, while a SECOND data
-/// member also faults its reads, exceeds what a single-position reconstruct can
-/// serve (the reconstruct read of the other data strip faults) → the read
-/// surfaces an error rather than returning wrong data.
+/// RAID6 budget: with two data members that do not read, both parities together still
+/// give the data. With a third one the read errors and never returns wrong data.
 #[test]
 #[ignore = "fault-injection: installs a per-PD read fault on a live PD"]
-fn raid6_read_eio_two_data_faults_over_budget_errors() {
+fn raid6_read_eio_two_data_faults_reconstruct_and_a_third_errors() {
     let dir = TempDir::new().unwrap();
     let (pool, _) = make_pool(&dir, 4);
     let id = pool.create_ld(LdSpec::raid6(2, 1, 1, 0)).unwrap();
-    let ld = pool.open_ld(id).unwrap();
-    ld.write_at(0, &pattern(10, 8192, 0)).unwrap(); // fill both data strips
-    drop(ld);
+    let payload = pattern(10, 8192, 0);
+    pool.open_ld(id).unwrap().write_at(0, &payload).unwrap(); // fill both data strips
 
     let desc = pool.find_ld(id).unwrap();
-    pool.pd(desc.members[0].pd).unwrap().set_read_faulting(true); // data 0
-    pool.pd(desc.members[1].pd).unwrap().set_read_faulting(true); // data 1
-
+    let fault = |pos: usize| pool.pd(desc.members[pos].pd).unwrap().set_read_faulting(true);
+    fault(0);
+    fault(1);
     let ld = pool.open_ld(id).unwrap();
     let mut buf = vec![0u8; 4096];
-    assert!(
-        ld.read_at(0, &mut buf).is_err(),
-        "two data members faulting reads ⇒ single-position reconstruct can't \
-         serve it ⇒ read must error (no wrong data)"
-    );
+    ld.read_at(0, &mut buf).expect("both parities are there");
+    assert!(buf == payload[..4096]);
+
+    fault(2);
+    assert!(ld.read_at(0, &mut buf).is_err(), "three members do not read");
 }
 
 /// RAID5 RMW write where the modified position's OLD-data read faults: RMW

@@ -275,6 +275,7 @@ impl Pool {
                 }]);
                 return Err(e);
             }
+            runtime.has_wrong_data(place / set_size);
             // The handles reopen without it.
             runtime.bump();
             marked += 1;

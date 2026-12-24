@@ -64,7 +64,6 @@
 //!   re-encode the missing parity. Implemented as two passes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 
@@ -273,53 +272,6 @@ impl LdRaid6 {
         self.faults = faults;
     }
 
-    /// Reconstruct a data range of a member that is gone, or faulted at RUNTIME
-    /// while the LD still believes it healthy (dead-but-not-yet-isolated). Counts
-    /// that position as lost in addition to the members that are gone or out of
-    /// date, and dispatches to the P/Q reconstruct that fits — within R6's budget
-    /// of 2. Errors (never returns wrong data) when that is exceeded or a survivor
-    /// read also faults. `out.len()` may cover any block-aligned range contained
-    /// within one strip; parity reconstruction is byte-wise, so every survivor is
-    /// read at the same `in_chunklet_off` for exactly `out.len()` bytes.
-    fn reconstruct_data_range(
-        &self,
-        set_idx: usize,
-        data_pos: usize,
-        in_chunklet_off: u64,
-        out: &mut [u8],
-    ) -> ChunkletResult<()> {
-        let ef: Vec<usize> = (0..self.data_per_set)
-            .filter(|&pos| pos == data_pos || !self.has_data(self.member_idx_data(set_idx, pos)))
-            .collect();
-        let p_ok = self.has_data(self.member_idx_p(set_idx));
-        let q_ok = self.has_data(self.member_idx_q(set_idx));
-        match ef.len() {
-            1 => {
-                if p_ok {
-                    self.reconstruct_one_data(set_idx, data_pos, in_chunklet_off, out)
-                } else if q_ok {
-                    self.reconstruct_one_data_via_q(set_idx, data_pos, in_chunklet_off, out)
-                } else {
-                    Err(ChunkletError::Invariant(format!(
-                        "Raid6 set {}: 1 data + both parity unavailable — read reconstruct over budget",
-                        set_idx
-                    )))
-                }
-            }
-            2 if p_ok && q_ok => {
-                let (x, y) = (ef[0], ef[1]);
-                let (dx, dy) =
-                    self.reconstruct_two_data(set_idx, x, y, in_chunklet_off, out.len())?;
-                out.copy_from_slice(if data_pos == x { &dx } else { &dy });
-                Ok(())
-            }
-            _ => Err(ChunkletError::Invariant(format!(
-                "Raid6 set {}: effective failed data set {:?} + parity(P_ok={}, Q_ok={}) exceeds budget 2",
-                set_idx, ef, p_ok, q_ok
-            ))),
-        }
-    }
-
     /// Carve one op's `buf` into its strip-bounded segments and push the healthy
     /// ones onto `out` as `StripRead`s, so a caller can submit every segment of
     /// every op in ONE cross-PD batch.
@@ -520,7 +472,7 @@ impl LdRaid6 {
     /// stripes strictly below the set cursor (already-backfilled stripes that
     /// must stay current). `strip_for(pos_in_set)` yields the full strip bytes
     /// for a member position (data `0..K`, P=`K`, Q=`K+1`). A shadow write
-    /// failure sets `aborted` (Phase C then skips the swap) but does NOT fail
+    /// failure keeps the set from being committed but does NOT fail
     /// the foreground write — live data is intact via reconstruct.
     fn write_forward(
         &self,
@@ -532,9 +484,6 @@ impl LdRaid6 {
         let Some(progress) = guard.as_ref() else {
             return;
         };
-        if progress.aborted.load(Ordering::Relaxed) {
-            return;
-        }
         let Some(sr) = progress
             .targets_by_set
             .get(set_idx)
@@ -542,8 +491,7 @@ impl LdRaid6 {
         else {
             return;
         };
-        let set_stripe_n = strip_base / self.strip_bytes;
-        if set_stripe_n >= sr.cursor.load(Ordering::Acquire) {
+        if !sr.takes_writes_to(strip_base / self.strip_bytes) {
             return;
         }
         let prepared: Vec<_> = sr
@@ -563,14 +511,7 @@ impl LdRaid6 {
         let results = submit_strip_writes_detailed(&writes);
         for ((shadow, _), result) in prepared.iter().zip(results) {
             if let Err(e) = result {
-                tracing::error!(
-                    "online rebuild: shadow write-forward failed (set {} pos {} chunklet {}): {} — aborting rebuild",
-                    set_idx,
-                    shadow.pos_in_set,
-                    shadow.chunklet_index,
-                    e
-                );
-                progress.aborted.store(true, Ordering::Relaxed);
+                sr.forward_failed(set_idx, shadow, &e);
             }
         }
     }
@@ -658,20 +599,6 @@ impl LdRaid6 {
         let pd = self.member_pd(m)?;
         let chunklet_idx = self.desc.members[m].chunklet_index;
         pd.read_chunklet_user(chunklet_idx, in_chunklet_off, bytes)
-    }
-
-    fn read_p(&self, set_idx: usize, off: u64, bytes: &mut [u8]) -> ChunkletResult<()> {
-        let m = self.member_idx_p(set_idx);
-        let pd = self.member_pd(m)?;
-        let chunklet_idx = self.desc.members[m].chunklet_index;
-        pd.read_chunklet_user(chunklet_idx, off, bytes)
-    }
-
-    fn read_q(&self, set_idx: usize, off: u64, bytes: &mut [u8]) -> ChunkletResult<()> {
-        let m = self.member_idx_q(set_idx);
-        let pd = self.member_pd(m)?;
-        let chunklet_idx = self.desc.members[m].chunklet_index;
-        pd.read_chunklet_user(chunklet_idx, off, bytes)
     }
 
     /// Indices of failed data positions in the given set (subset of 0..K).

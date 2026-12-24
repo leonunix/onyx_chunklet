@@ -13,12 +13,8 @@ impl LdRaid5 {
         out: &mut [u8],
     ) -> ChunkletResult<()> {
         out.fill(0);
-        let mut tmp = vec![0u8; out.len()];
-        for pos in 0..self.data_per_set {
-            self.read_data_strip(set_idx, pos, in_chunklet_off, &mut tmp)?;
-            xor_into(out, &tmp);
-        }
-        Ok(())
+        let data = (0..self.data_per_set).map(|pos| self.member_idx_data(set_idx, pos));
+        self.xor_members(data, in_chunklet_off, out)
     }
 
     /// How many strips fit in one chunklet at the current strip size.
@@ -73,17 +69,26 @@ impl LdRaid5 {
                 missing_data_pos, self.data_per_set
             )));
         }
-        // Start with parity, XOR every surviving data strip in.
-        self.read_parity_strip(set_idx, in_chunklet_off, out)?;
-        let mut tmp = vec![0u8; out.len()];
-        for pos in 0..self.data_per_set {
-            if pos == missing_data_pos {
-                continue;
-            }
-            self.read_data_strip(set_idx, pos, in_chunklet_off, &mut tmp)?;
-            xor_into(out, &tmp);
-        }
-        Ok(())
+        // The parity and every surviving data strip.
+        let base = set_idx * self.desc.set_size as usize;
+        let survivors = (0..=self.data_per_set).filter(|pos| *pos != missing_data_pos);
+        out.fill(0);
+        self.xor_members(survivors.map(|pos| base + pos), in_chunklet_off, out)
+    }
+
+    /// XOR the same range of `members` into `out`.
+    fn xor_members(
+        &self,
+        members: impl Iterator<Item = usize>,
+        in_chunklet_off: u64,
+        out: &mut [u8],
+    ) -> ChunkletResult<()> {
+        let chunklets = members
+            .map(|m| Ok((self.member_pd(m)?, self.desc.members[m].chunklet_index)))
+            .collect::<ChunkletResult<Vec<_>>>()?;
+        crate::ld::read_same_range(&chunklets, in_chunklet_off, out.len(), |strips| {
+            strips.for_each(|strip| xor_into(out, strip))
+        })
     }
 
     /// Fallback for the fast batched read (`read_at` / `read_many_at`) when a

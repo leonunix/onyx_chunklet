@@ -22,18 +22,21 @@
 
 #[cfg(test)]
 mod crash_tests;
+mod backfill;
 mod cpg;
 mod disk;
 mod drain;
 mod fsck;
 mod ld_ops;
 mod open;
+mod placement;
 mod rebalance;
 mod rebuild;
 mod reintegrate;
 mod scrub;
 mod view;
 
+pub use backfill::{DEFAULT_REBUILD_WORKERS, MAX_REBUILD_WORKERS};
 pub use cpg::{CpgDescriptor, CpgList, CpgSpec};
 pub use disk::{AutoRecoverReport, LdRecoverReport, PdSpareRebalance, SpareRebalanceReport};
 pub use drain::DrainReport;
@@ -46,7 +49,7 @@ pub use scrub::{ScrubMismatch, ScrubMismatchKind, ScrubReport};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
@@ -91,6 +94,7 @@ pub struct Pool {
     /// No change of the pool's lists goes to disk below this generation; see
     /// [`view`].
     min_view_gen: AtomicU64,
+    rebuild_workers: AtomicUsize,
     /// Where LD IO reports a member that failed it. An LD write that absorbs a
     /// member EIO via inline degrade (`crate::ld::degrade`) best-effort sends the
     /// failed member to `suspect_rx`; onyx's isolation reactor drains
@@ -176,9 +180,6 @@ pub(crate) fn new_rebuild_cell() -> RebuildCell {
 /// stripes below the set's cursor (see `SetRebuild::cursor`).
 pub(crate) struct RebuildProgress {
     pub targets_by_set: Vec<Option<SetRebuild>>,
-    /// Set true if any shadow write failed (shadow PD died mid-rebuild). Worker
-    /// + foreground stop write-forwarding; Phase C aborts the descriptor swap.
-    pub aborted: AtomicBool,
 }
 
 pub(crate) struct SetRebuild {
@@ -187,6 +188,38 @@ pub(crate) struct SetRebuild {
     /// advanced by the worker under the shared stripe lock.
     pub cursor: AtomicU64,
     pub shadows: Vec<ShadowTarget>,
+    /// A foreground write did not reach a shadow, or see [`LdRuntime::has_wrong_data`].
+    /// The set is not forwarded to any more, and must not be committed.
+    pub failed: AtomicBool,
+}
+
+impl SetRebuild {
+    pub fn new(shadows: Vec<ShadowTarget>) -> Self {
+        Self {
+            cursor: AtomicU64::new(0),
+            shadows,
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a foreground write to stripe `n` has to go to the shadows too. The caller
+    /// holds the lock of that stripe.
+    pub fn takes_writes_to(&self, n: u64) -> bool {
+        n < self.cursor.load(Ordering::Acquire) && !self.failed.load(Ordering::Relaxed)
+    }
+
+    /// The foreground write itself is fine without the shadow.
+    pub fn forward_failed(&self, set_idx: usize, shadow: &ShadowTarget, e: &ChunkletError) {
+        tracing::error!(
+            "online rebuild: write to the new member (set {} pos {} chunklet {}) failed: {}",
+            set_idx,
+            shadow.pos_in_set,
+            shadow.chunklet_index,
+            e
+        );
+        shadow.pd.set_unreliable();
+        self.failed.store(true, Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct ShadowTarget {
@@ -249,6 +282,17 @@ impl LdRuntime {
 
     pub fn bump(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A member of set `set_idx` turned out to have wrong data. Then what a rebuild that
+    /// runs took from it is wrong as well. (One that only misses writes from now on had
+    /// good data until then.) The caller holds `io_lock.write()`, as does a commit.
+    pub fn has_wrong_data(&self, set_idx: usize) {
+        let progress = self.rebuild.read();
+        let set = progress.as_ref().and_then(|p| p.targets_by_set.get(set_idx)?.as_ref());
+        if let Some(sr) = set {
+            sr.failed.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn mark_dropped(&self) {
@@ -460,6 +504,7 @@ impl Pool {
             manifest_lock: Mutex::new(()),
             me: me.clone(),
             min_view_gen: AtomicU64::new(min_view_gen),
+            rebuild_workers: AtomicUsize::new(backfill::DEFAULT_REBUILD_WORKERS),
             faults,
             suspect_rx,
             lock_group_overrides,
@@ -543,6 +588,17 @@ impl Pool {
     pub fn set_unlocked_reads(&self, ld_id: LdId, unlocked: bool) -> Option<bool> {
         let runtime = self.state.read().ld_runtime.get(&ld_id).cloned()?;
         Some(runtime.unlocked_reads.swap(unlocked, Ordering::Relaxed))
+    }
+
+    /// How many sets a rebuild works on at the same time. A running one follows within
+    /// the time that a set takes, so this also slows one down.
+    pub fn set_rebuild_workers(&self, workers: usize) {
+        let workers = workers.clamp(1, backfill::MAX_REBUILD_WORKERS);
+        self.rebuild_workers.store(workers, Ordering::Relaxed);
+    }
+
+    pub fn rebuild_workers(&self) -> usize {
+        self.rebuild_workers.load(Ordering::Relaxed)
     }
 
     /// `Failed` for a PD that is marked so, or that was not there at the open.
@@ -768,29 +824,30 @@ impl Pool {
                 .ld_list
                 .lds
                 .iter()
-                .filter(|desc| {
-                    desc.members
-                        .iter()
-                        .any(|m| m.pd == pd_id && m.chunklet_index == chunklet_index)
-                })
                 .filter_map(|desc| {
-                    s.ld_runtime
-                        .get(&desc.id)
-                        .cloned()
-                        .map(|runtime| (desc.id, runtime))
+                    let place = desc
+                        .members
+                        .iter()
+                        .position(|m| m.pd == pd_id && m.chunklet_index == chunklet_index)?;
+                    let set_idx = place / desc.set_size as usize;
+                    let runtime = s.ld_runtime.get(&desc.id).cloned()?;
+                    Some((desc.id, set_idx, runtime))
                 })
                 .collect::<Vec<_>>();
-            affected.sort_by_key(|(ld_id, _)| *ld_id);
+            affected.sort_by_key(|(ld_id, _, _)| *ld_id);
             (pd, affected)
         };
         let _io_guards = affected
             .iter()
-            .map(|(_, runtime)| runtime.io_lock.write())
+            .map(|(_, _, runtime)| runtime.io_lock.write())
             .collect::<Vec<_>>();
         self.commit_on_pd(&pd, move |_body, bitmap| {
             bitmap.set(chunklet_index, crate::types::ChunkletState::Bad)
         })?;
-        for (_, runtime) in &affected {
+        // A rebuild that runs opened its members before.
+        pd.set_chunklet_out_of_date(chunklet_index, true);
+        for (_, set_idx, runtime) in &affected {
+            runtime.has_wrong_data(*set_idx);
             runtime.bump();
         }
         Ok(())

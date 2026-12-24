@@ -4,51 +4,168 @@
 use super::*;
 
 impl LdRaid6 {
-    /// Encode P from all K data strips at `in_chunklet_off`, reconstructing those that
-    /// are lost.
-    pub fn encode_p_strip(
-        &self,
-        set_idx: usize,
-        in_chunklet_off: u64,
-        out: &mut [u8],
-    ) -> ChunkletResult<()> {
-        out.fill(0);
-        let mut tmp = vec![0u8; out.len()];
-        for pos in 0..self.data_per_set {
-            self.read_or_reconstruct(set_idx, pos, in_chunklet_off, &mut tmp)?;
-            gf256::xor_into(out, &tmp);
-        }
-        Ok(())
-    }
-
-    /// [`Self::encode_p_strip`] for Q.
-    pub fn encode_q_strip(
-        &self,
-        set_idx: usize,
-        in_chunklet_off: u64,
-        out: &mut [u8],
-    ) -> ChunkletResult<()> {
-        out.fill(0);
-        let mut tmp = vec![0u8; out.len()];
-        for pos in 0..self.data_per_set {
-            self.read_or_reconstruct(set_idx, pos, in_chunklet_off, &mut tmp)?;
-            gf256::mul_xor_into(out, &tmp, gf256::g_pow(pos));
-        }
-        Ok(())
-    }
-
-    fn read_or_reconstruct(
+    /// Reconstruct a data range of a member that is gone, or faulted at RUNTIME
+    /// while the LD still believes it healthy (dead-but-not-yet-isolated). See
+    /// [`Self::recover`]. `out.len()` may cover any block-aligned range contained
+    /// within one strip.
+    pub(super) fn reconstruct_data_range(
         &self,
         set_idx: usize,
         data_pos: usize,
         in_chunklet_off: u64,
         out: &mut [u8],
     ) -> ChunkletResult<()> {
-        if self.has_data(self.member_idx_data(set_idx, data_pos)) {
-            self.read_data_strip(set_idx, data_pos, in_chunklet_off, out)
-        } else {
-            self.reconstruct_data_range(set_idx, data_pos, in_chunklet_off, out)
+        self.recover(set_idx, data_pos, in_chunklet_off, out)
+    }
+
+    /// Compute a range of the member at `want` in the set from the others.
+    ///
+    /// Counts that position as lost in addition to the members that are gone or out of
+    /// date. If another one does not read here, it counts as lost too, as long as that
+    /// is within R6's budget of 2: after a disk failed, the second parity is there for
+    /// exactly that. Errors (never returns wrong data) when it is exceeded. Parity is
+    /// byte-wise, so every survivor is read at the same `in_chunklet_off`.
+    fn recover(
+        &self,
+        set_idx: usize,
+        want: usize,
+        in_chunklet_off: u64,
+        out: &mut [u8],
+    ) -> ChunkletResult<()> {
+        let n = self.desc.set_size as usize;
+        let has_data = |pos: usize| self.has_data(set_idx * n + pos);
+        let mut lost: Vec<usize> = (0..n).filter(|pos| *pos == want || !has_data(*pos)).collect();
+        loop {
+            let fault = match self.recover_without(set_idx, want, &lost, in_chunklet_off, out) {
+                Err(e) if is_runtime_read_fault(&e) => e,
+                res => return res,
+            };
+            let mut unread = Vec::new();
+            for pos in (0..n).filter(|pos| !lost.contains(pos)) {
+                let read = |pos| {
+                    self.read_members(set_idx, &[pos], in_chunklet_off, out.len(), |_, _| ())
+                };
+                if read(pos).is_err() {
+                    unread.push(pos);
+                }
+            }
+            if unread.is_empty() {
+                // It reads now.
+                return self.recover_without(set_idx, want, &lost, in_chunklet_off, out);
+            }
+            if lost.len() + unread.len() > 2 {
+                let strip = self.strip_bytes as usize;
+                if out.len() <= strip {
+                    return Err(fault);
+                }
+                // The bad sectors of two members can be in different stripes.
+                return out.chunks_mut(strip).enumerate().try_for_each(|(i, out)| {
+                    self.recover(set_idx, want, in_chunklet_off + (i * strip) as u64, out)
+                });
+            }
+            let suspects = unread.iter().map(|pos| {
+                let m = &self.desc.members[set_idx * n + pos];
+                SuspectMember {
+                    pd_id: m.pd,
+                    chunklet_index: m.chunklet_index,
+                }
+            });
+            self.faults.report(suspects.collect());
+            tracing::warn!(
+                "RAID6 LD {} set {}: member {} does not read at {:#x}, going on with the other \
+                 parity: {}",
+                self.desc.id,
+                set_idx,
+                unread[0],
+                in_chunklet_off,
+                fault
+            );
+            lost.append(&mut unread);
         }
+    }
+
+    /// [`Self::recover`] without the members at `lost`, which `want` is one of.
+    fn recover_without(
+        &self,
+        set_idx: usize,
+        want: usize,
+        lost: &[usize],
+        in_chunklet_off: u64,
+        out: &mut [u8],
+    ) -> ChunkletResult<()> {
+        let (p, q) = (self.data_per_set, self.data_per_set + 1);
+        let mut lost_data: Vec<usize> = lost.iter().copied().filter(|pos| *pos < p).collect();
+        lost_data.sort();
+        match (&lost_data[..], lost.contains(&p), lost.contains(&q)) {
+            _ if lost.len() > 2 => Err(ChunkletError::Invariant(format!(
+                "Raid6 set {}: members {:?} are lost, which exceeds budget 2",
+                set_idx, lost
+            ))),
+            (_, _, _) if want >= p => {
+                out.fill(0);
+                self.for_each_data(set_idx, lost, in_chunklet_off, out.len(), |pos, data| {
+                    let factor = if want == p { 1 } else { gf256::g_pow(pos) };
+                    gf256::mul_xor_into(out, data, factor)
+                })
+            }
+            ([x, y], _, _) => {
+                let (dx, dy) =
+                    self.reconstruct_two_data(set_idx, *x, *y, in_chunklet_off, out.len())?;
+                out.copy_from_slice(if want == *x { &dx } else { &dy });
+                Ok(())
+            }
+            (_, false, _) => self.reconstruct_one_data(set_idx, want, in_chunklet_off, out),
+            _ => self.reconstruct_one_data_via_q(set_idx, want, in_chunklet_off, out),
+        }
+    }
+
+    /// Hand every data strip of the stripe to `use_it`, with those at `lost`
+    /// reconstructed.
+    fn for_each_data(
+        &self,
+        set_idx: usize,
+        lost: &[usize],
+        in_chunklet_off: u64,
+        len: usize,
+        mut use_it: impl FnMut(usize, &[u8]),
+    ) -> ChunkletResult<()> {
+        let there = self.survivors(lost, &[]);
+        self.read_members(set_idx, &there, in_chunklet_off, len, &mut use_it)?;
+        for &pos in lost.iter().filter(|pos| **pos < self.data_per_set) {
+            let mut data = vec![0u8; len];
+            self.recover_without(set_idx, pos, lost, in_chunklet_off, &mut data)?;
+            use_it(pos, &data);
+        }
+        Ok(())
+    }
+
+    /// Read the same range of the members at `positions` in the set, all at once, and
+    /// hand each to `use_it` with its position.
+    fn read_members(
+        &self,
+        set_idx: usize,
+        positions: &[usize],
+        in_chunklet_off: u64,
+        len: usize,
+        mut use_it: impl FnMut(usize, &[u8]),
+    ) -> ChunkletResult<()> {
+        let base = set_idx * self.desc.set_size as usize;
+        let chunklets = positions
+            .iter()
+            .map(|pos| {
+                let m = base + pos;
+                Ok((self.member_pd(m)?, self.desc.members[m].chunklet_index))
+            })
+            .collect::<ChunkletResult<Vec<_>>>()?;
+        crate::ld::read_same_range(&chunklets, in_chunklet_off, len, |strips| {
+            positions.iter().zip(strips).for_each(|(pos, strip)| use_it(*pos, strip))
+        })
+    }
+
+    /// The positions of the data strips that are not in `missing`, and `parity`.
+    fn survivors(&self, missing: &[usize], parity: &[usize]) -> Vec<usize> {
+        let data = (0..self.data_per_set).filter(|pos| !missing.contains(pos));
+        data.chain(parity.iter().copied()).collect()
     }
 
     pub fn stripes_per_chunklet(&self) -> u64 {
@@ -63,9 +180,8 @@ impl LdRaid6 {
         self.data_per_set
     }
 
-    /// Generic per-member rebuild helper: dispatches to the right reconstruct
-    /// path based on member role + what else of the set is lost. The member itself
-    /// can still be there, on a PD that is drained.
+    /// [`Self::recover`] for a rebuild. The member itself can still be there, on a PD
+    /// that is drained.
     pub fn reconstruct_member_strip(
         &self,
         member_idx: usize,
@@ -75,13 +191,7 @@ impl LdRaid6 {
         let n = self.desc.set_size as usize;
         let set_idx = member_idx / n;
         let pos = member_idx % n;
-        if pos == self.data_per_set {
-            self.encode_p_strip(set_idx, in_chunklet_off, out)
-        } else if pos == self.data_per_set + 1 {
-            self.encode_q_strip(set_idx, in_chunklet_off, out)
-        } else {
-            self.reconstruct_data_range(set_idx, pos, in_chunklet_off, out)
-        }
+        self.recover(set_idx, pos, in_chunklet_off, out)
     }
 
     /// Reconstruct one missing data position via P (XOR of surviving data
@@ -99,16 +209,11 @@ impl LdRaid6 {
                 missing_data_pos, self.data_per_set
             )));
         }
-        self.read_p(set_idx, in_chunklet_off, out)?;
-        let mut tmp = vec![0u8; out.len()];
-        for pos in 0..self.data_per_set {
-            if pos == missing_data_pos {
-                continue;
-            }
-            self.read_data_strip(set_idx, pos, in_chunklet_off, &mut tmp)?;
-            gf256::xor_into(out, &tmp);
-        }
-        Ok(())
+        out.fill(0);
+        let survivors = self.survivors(&[missing_data_pos], &[self.data_per_set]);
+        self.read_members(set_idx, &survivors, in_chunklet_off, out.len(), |_, strip| {
+            gf256::xor_into(out, strip)
+        })
     }
 
     /// Reconstruct one missing data position via Q (used when P is the
@@ -129,21 +234,14 @@ impl LdRaid6 {
                 missing_data_pos, self.data_per_set
             )));
         }
-        self.read_q(set_idx, in_chunklet_off, out)?;
-        let mut tmp = vec![0u8; out.len()];
-        for pos in 0..self.data_per_set {
-            if pos == missing_data_pos {
-                continue;
-            }
-            self.read_data_strip(set_idx, pos, in_chunklet_off, &mut tmp)?;
-            gf256::mul_xor_into(out, &tmp, gf256::g_pow(pos));
-        }
-        // out now = g^x · D_x; multiply by g^(-x) = inv(g^x).
+        // Q ⊕ Σ g^i · D_i = g^x · D_x, times g^(-x).
         let g_neg_x = gf256::inv(gf256::g_pow(missing_data_pos));
-        for byte in out.iter_mut() {
-            *byte = gf256::mul(*byte, g_neg_x);
-        }
-        Ok(())
+        out.fill(0);
+        let survivors = self.survivors(&[missing_data_pos], &[self.data_per_set + 1]);
+        self.read_members(set_idx, &survivors, in_chunklet_off, out.len(), |pos, strip| {
+            let g_i = if pos < self.data_per_set { gf256::g_pow(pos) } else { 1 };
+            gf256::mul_xor_into(out, strip, gf256::mul(g_i, g_neg_x))
+        })
     }
 
     /// Reconstruct two missing data positions x < y via the PQ system.
@@ -165,18 +263,17 @@ impl LdRaid6 {
         // Compute Pd = ⊕ surviving D_i ⊕ P,  Qd = ⊕ g^i·surviving D_i ⊕ Q.
         let mut pd = vec![0u8; strip_len];
         let mut qd = vec![0u8; strip_len];
-        let mut tmp = vec![0u8; strip_len];
-
-        self.read_p(set_idx, in_chunklet_off, &mut pd)?;
-        self.read_q(set_idx, in_chunklet_off, &mut qd)?;
-        for i in 0..self.data_per_set {
-            if i == x || i == y {
-                continue;
+        let (p, q) = (self.data_per_set, self.data_per_set + 1);
+        let survivors = self.survivors(&[x, y], &[p, q]);
+        self.read_members(set_idx, &survivors, in_chunklet_off, strip_len, |pos, strip| {
+            if pos != q {
+                gf256::xor_into(&mut pd, strip);
             }
-            self.read_data_strip(set_idx, i, in_chunklet_off, &mut tmp)?;
-            gf256::xor_into(&mut pd, &tmp);
-            gf256::mul_xor_into(&mut qd, &tmp, gf256::g_pow(i));
-        }
+            if pos != p {
+                let g_i = if pos == q { 1 } else { gf256::g_pow(pos) };
+                gf256::mul_xor_into(&mut qd, strip, g_i);
+            }
+        })?;
 
         // Solve:
         //   Pd = D_x ⊕ D_y
@@ -194,10 +291,8 @@ impl LdRaid6 {
         let denom_inv = gf256::inv(denom);
 
         let mut dx = vec![0u8; strip_len];
-        for i in 0..strip_len {
-            let qbyte = qd[i] ^ gf256::mul(gy, pd[i]);
-            dx[i] = gf256::mul(qbyte, denom_inv);
-        }
+        gf256::mul_xor_into(&mut dx, &qd, denom_inv);
+        gf256::mul_xor_into(&mut dx, &pd, gf256::mul(gy, denom_inv));
         let mut dy = pd; // re-use
                          // dy currently = Pd; we want dy = D_x ⊕ Pd. So XOR dx into dy.
         gf256::xor_into(&mut dy, &dx);

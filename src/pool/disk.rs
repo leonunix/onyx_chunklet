@@ -176,15 +176,7 @@ impl Pool {
     }
 
     pub fn auto_recover(&self, scrub_first: bool) -> AutoRecoverReport {
-        let ld_ids: Vec<LdId> = self
-            .state
-            .read()
-            .ld_list
-            .lds
-            .iter()
-            .filter(|desc| !matches!(desc.raid_level, RaidLevel::Plain | RaidLevel::Raid0))
-            .map(|desc| desc.id)
-            .collect();
+        let ld_ids = self.recovery_order();
 
         let mut report = AutoRecoverReport {
             attempted: 0,
@@ -227,6 +219,7 @@ impl Pool {
                     }
                 }
                 Err(e) => {
+                    tracing::error!("LD {} stays without its lost members: {}", ld_id, e);
                     ld_report.error = Some(format!("rebuild: {}", e));
                     report.failed += 1;
                 }
@@ -234,6 +227,26 @@ impl Pool {
             report.lds.push(ld_report);
         }
         report
+    }
+
+    /// The redundant LDs, those that can lose the fewest further members first. Of
+    /// equal ones the quickest to rebuild is first: a large LD takes hours.
+    fn recovery_order(&self) -> Vec<LdId> {
+        let lds = self.state.read().ld_list.lds.clone();
+        let mut order: Vec<(usize, usize, LdId)> = lds
+            .iter()
+            .filter(|desc| !matches!(desc.raid_level, RaidLevel::Plain | RaidLevel::Raid0))
+            .map(|desc| {
+                let n = desc.set_size as usize;
+                let sets = desc.members.chunks(n);
+                let lost = sets.map(|set| set.iter().filter(|m| self.is_lost(m)).count());
+                let (most, all) = lost.fold((0, 0), |(most, all), n| (most.max(n), all + n));
+                (desc.raid_level.tolerance(n).saturating_sub(most), all, desc.id)
+            })
+            .collect();
+        // Stable, so LDs that are alike stay in the order they were created.
+        order.sort_by_key(|(can_lose, lost, _)| (*can_lose, *lost));
+        order.into_iter().map(|(_, _, id)| id).collect()
     }
 
     fn set_pd_failed_flag(&self, pd_id: PdId, failed: bool) -> ChunkletResult<()> {

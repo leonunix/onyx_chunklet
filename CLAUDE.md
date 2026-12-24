@@ -147,8 +147,12 @@ offset 1 MiB       : 第一个 chunklet 起始
 - **写失败超过冗余**（返回错误，成员不作废）的 RAID5/6 条带记入 `FaultReporter::note_parity`：校验不可信，
   整条重算成功之前不准走增量写（PDW/RMW）。只在内存里，重启后就是普通的 write hole。
 - 重建 / 搬迁每批都要查 `out_of_date_pd`，中途漏写的 PD 不能当数据来源；提交前再查一次目标盘。
+- **成员被判"数据是错的"**（scrub、`mark_chunklet_bad`）时，在 `io_lock.write()` 下调
+  `LdRuntime::has_wrong_data`：正在重建的那个 set 已经从它算出来的也是错的，整个 set 重来。
+  只是漏写的成员不用：漏写之前读到的都是好的，漏掉的那次写已经转发给新成员。
+- **已经填好的 set 一定要提交**，后面的 set 出错也一样：数据来源的盘可能刚坏，新成员就是唯一的好副本。
 - **drain 直接拷贝成员自己的数据**（`ShadowTarget::copy_source`），读不出来才用校验重算：write hole 之后
-  校验可能对不上，重算会毁掉好数据。提交前源 chunklet 必须仍然 `has_good_data`。
+  校验可能对不上，重算会毁掉好数据。
 - **scrub 标 `Bad` 前先看这个 set 还缺不缺得起**（`commit_bad_marks`，每扫完一个 set 就标，和写路径一样在
   `faults.unrecorded` 下决定）。缺不起就只告警，带错的那份留着用；标记写不进盘头就撤销，不能让 LD 停写。
 - **已知限制**：条带写失败、没有重写、之后又坏一块盘，这时降级读和重建会从不可信的校验算出错数据，不报错
@@ -235,10 +239,14 @@ Anvin 体系下成立——也就是说必须 encode/decode/RMW 全部用 Anvin�
 - 每盘按 `spare_pct`（默认 5%）保留 free chunklet 不发出去——这部分不参与 normal
   alloc，只在 rebuild 时用。
 - spare 选取优先级（HPE 同款）：同 PD 类型 → 同 HA 域 → 同 NUMA → 全局 free。
-- rebuild worker：N 个并发，每个锁一个 chunklet（`LdState::write` 局部模式），从
-  set 内存活成员重算数据，写到 spare，allocator commit 把 victim chunklet 标
-  `bad`、spare 标 `used`。**单次 commit 必须原子**（superblock COW pair 切一次）。
-- 背压：rebuild rate 受 user IO 限制（看 PD 的 `iostat` `%util`，>80% 暂停）。
+- 选位置在 `src/pool/placement.rs`：先挑最空的盘，挑不下去再用最大流（`plan_tight`）。池小而满时前者会
+  失败：10 块盘的 6+2，坏一块后每个 set 只剩两块盘可选。
+- 重建在 `src/pool/backfill.rs`：`Pool::set_rebuild_workers` 个线程各填一个 set，每批 256 KiB，批内持
+  `io_lock.read()` + stripe lock，批间全放掉。发起重建的线程每 10 s 把填好的 set 一起提交，**单次提交必须
+  原子**。提交时在 LD **当前**的描述符上替换成员（`with_moved_members`），不能用重建开始时的那份：
+  中途扩过容的 LD 会被截回去。
+- 没有自动限速，速度只由线程数决定。读不出来的成员：RAID6 改用另一份校验并上报 suspect；冗余不够的
+  set 跳过，其他 set 继续，最后报错。
 - crash mid-rebuild：通过 chunklet `generation` 字段判断，rebuild 写入 `gen+1`，旧
   数据 `gen`，启动时 chunklet header gen < superblock 记录的 target gen → 重新
   rebuild 这个 chunklet。

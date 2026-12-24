@@ -166,16 +166,13 @@ impl LdMirror {
     /// Mirror the just-written segments to the online-rebuild shadow copies for
     /// each rebuilding set, below that set's cursor, while the stripe locks are
     /// still held. A mirror shadow is just another identical copy, so the value
-    /// is the same `buf` slice — no parity math. Shadow-write failure sets
-    /// `aborted` (Phase C aborts) but does NOT fail the foreground write.
+    /// is the same `buf` slice — no parity math. Shadow-write failure keeps the
+    /// set from being committed but does NOT fail the foreground write.
     fn write_forward(&self, ops: &[(u64, &[u8])]) {
         let guard = self.rebuild.read();
         let Some(progress) = guard.as_ref() else {
             return;
         };
-        if progress.aborted.load(Ordering::Relaxed) {
-            return;
-        }
         let row_size = self.desc.row_size as usize;
         let mut writes = Vec::new();
         let mut contexts = Vec::new();
@@ -187,8 +184,7 @@ impl LdMirror {
                     .get(set_idx)
                     .and_then(|o| o.as_ref())
                 {
-                    let strip_n = off_in_c / self.strip_bytes;
-                    if strip_n < sr.cursor.load(Ordering::Acquire) {
+                    if sr.takes_writes_to(off_in_c / self.strip_bytes) {
                         for shadow in &sr.shadows {
                             writes.push(StripWrite {
                                 pd: shadow.pd.clone(),
@@ -196,7 +192,7 @@ impl LdMirror {
                                 in_chunklet_off: off_in_c,
                                 data: &buf[range.clone()],
                             });
-                            contexts.push((set_idx, shadow.pos_in_set));
+                            contexts.push((set_idx, sr, shadow));
                         }
                     }
                 }
@@ -204,15 +200,9 @@ impl LdMirror {
             });
         }
         let results = submit_strip_writes_detailed(&writes);
-        for ((set_idx, pos_in_set), result) in contexts.into_iter().zip(results) {
+        for ((set_idx, sr, shadow), result) in contexts.into_iter().zip(results) {
             if let Err(e) = result {
-                tracing::error!(
-                    "online rebuild (mirror): shadow write-forward failed (set {} pos {}): {} — aborting",
-                    set_idx,
-                    pos_in_set,
-                    e
-                );
-                progress.aborted.store(true, Ordering::Relaxed);
+                sr.forward_failed(set_idx, shadow, &e);
             }
         }
     }
@@ -315,6 +305,7 @@ impl LdMirror {
     ) -> ChunkletResult<()> {
         let n = self.desc.set_size as usize;
         let set_base = (failed_member_idx / n) * n;
+        let mut unread = None;
         for i in 0..n {
             let m = set_base + i;
             if m == failed_member_idx {
@@ -323,13 +314,24 @@ impl LdMirror {
             let chunklet_idx = self.desc.members[m].chunklet_index;
             let copy = self.members[m].as_ref();
             if let Some(pd) = copy.filter(|pd| pd.is_up_to_date(chunklet_idx)) {
-                return pd.read_chunklet_user(chunklet_idx, in_chunklet_off, out);
+                match pd.read_chunklet_user(chunklet_idx, in_chunklet_off, out) {
+                    Err(e) if is_runtime_read_fault(&e) => {
+                        self.faults.report(vec![SuspectMember {
+                            pd_id: pd.pd_id(),
+                            chunklet_index: chunklet_idx,
+                        }]);
+                        unread = Some(e)
+                    }
+                    res => return res,
+                }
             }
         }
-        Err(ChunkletError::Invariant(format!(
-            "Mirror set base={} has no live sibling for failed member {}",
-            set_base, failed_member_idx
-        )))
+        Err(unread.unwrap_or_else(|| {
+            ChunkletError::Invariant(format!(
+                "Mirror set base={} has no live sibling for failed member {}",
+                set_base, failed_member_idx
+            ))
+        }))
     }
 
     /// Round-robin pick a live copy for the (row, set) segment using that
@@ -678,9 +680,9 @@ impl LogicalDisk for LdMirror {
         // absorbed as long as ≥1 copy of each segment survived. Failed members
         // are reported for fast isolation + rebuild.
         let results = submit_strip_writes_detailed(&writes);
-        self.absorb(&writes, &results, &group_of, &sets)?;
+        let outcome = self.absorb(&writes, &results, &group_of, &sets);
         self.write_forward(&[(offset, buf)]);
-        Ok(())
+        outcome
     }
 
     fn write_many_at(&self, ops: &[(u64, &[u8])]) -> ChunkletResult<()> {
@@ -781,6 +783,9 @@ impl LogicalDisk for LdMirror {
         let absorb_started = std::time::Instant::now();
         let outcome = self.absorb(&writes, &results, &group_of, &sets);
         let absorb_elapsed = absorb_started.elapsed();
+        // Also after an error: it is about some of the segments, and the others are
+        // written.
+        self.write_forward(ops);
         drop(stripe_guards);
         let total_elapsed = total_started.elapsed();
         if total_elapsed >= std::time::Duration::from_millis(5) {
@@ -799,9 +804,7 @@ impl LogicalDisk for LdMirror {
                 "slow mirror write_many"
             );
         }
-        outcome?;
-        self.write_forward(ops);
-        Ok(())
+        outcome
     }
 
     fn flush(&self) -> ChunkletResult<()> {

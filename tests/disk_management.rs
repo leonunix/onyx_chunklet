@@ -125,6 +125,25 @@ fn auto_recover_rebuilds_failed_members() {
     assert_eq!(readback, payload);
 }
 
+/// A mirror that lost a copy has no other one, while a RAID6 can lose one more member.
+#[test]
+fn auto_recover_begins_with_the_ld_that_can_lose_the_least() {
+    let dir = TempDir::new().unwrap();
+    let (pool, _) = make_pool(&dir, 6);
+    let raid6 = pool.create_ld(LdSpec::raid6(2, 1, 1, 0)).unwrap();
+    let mirror = pool.create_ld(LdSpec::mirror(3, 1, 1, 0)).unwrap();
+    let pair = pool.create_ld(LdSpec::mirror(2, 1, 1, 0)).unwrap();
+
+    let failed_pd = pool.find_ld(pair).unwrap().members[0].pd;
+    pool.mark_pd_failed(failed_pd).unwrap();
+    let report = pool.auto_recover(false);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.lds[0].ld_id, pair);
+    assert_eq!(report.lds[0].rebuilt_members, 1);
+    let rest: Vec<_> = report.lds[1..].iter().map(|ld| ld.ld_id).collect();
+    assert!(rest.contains(&raid6) && rest.contains(&mirror));
+}
+
 #[test]
 fn recovery_cycle_skips_blank_replacement_and_emits_dashboard_snapshot() {
     let dir = TempDir::new().unwrap();

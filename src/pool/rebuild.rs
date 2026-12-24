@@ -13,40 +13,18 @@
 //! 1 failure per set, Raid6 up to 2. More failures than the level can
 //! cover return `Invariant("unrecoverable")`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::chunklet::ChunkletHeader;
 use crate::error::{ChunkletError, ChunkletResult};
-use crate::io::backend::{submit_strip_writes, StripWrite};
-use crate::io::{with_io_class, IoClass};
 use crate::ld::descriptor::{LdDescriptor, LdList};
-use crate::ld::{LdMirror, LdRaid5, LdRaid6, ReconstructEngine};
 use crate::pd::PhysicalDisk;
+use crate::pool::backfill::Backfill;
+use crate::pool::placement::{plan_replacements, plan_tight};
 use crate::pool::view::BitmapEdits;
-use crate::pool::{LdRuntime, PdHealth, Pool, RebuildProgress, SetRebuild, ShadowTarget};
+use crate::pool::{PdHealth, Pool, RebuildProgress, SetRebuild, ShadowTarget};
 use crate::types::{ChunkletState, LdId, LdMember, LdRole, PdId, RaidLevel};
-
-/// Batch size for the online-rebuild backfill: how many contiguous strips a
-/// single stripe-lock acquisition covers, reconstructed with one range read
-/// per survivor + one range write per shadow.
-///
-/// This is deliberately SMALL (not throughput-maximizing). Phase B holds the
-/// SAME stripe locks foreground writes take (a 1024-bucket hashed table,
-/// `ld/mod.rs`), so the batch size directly bounds how much foreground write
-/// latency a rebuild can inflict: at 256 KiB / 4 KiB = 64 strips, a batch
-/// holds ~64 of 1024 buckets for ~one range-IO round-trip. The disks are
-/// near-idle during rebuild — the lock, not bandwidth, was starving foreground
-/// — so we keep the window tiny rather than chase rebuild speed. (The old
-/// 1 MiB value only batched the LOCK; the IO was still per-4 KiB-strip and
-/// synchronous, so a batch held ~256 buckets for ~25 ms and devastated
-/// foreground writes.)
-const REBUILD_BATCH_BYTES: u64 = 256 * 1024;
-
-/// Failed reads of the drained members of a set after which the rest of them is
-/// reconstructed. On a dying disk each one can take its whole timeout.
-const MAX_FAILED_COPIES: u32 = 8;
 
 /// A rebuild may leave a target PD this fraction of a PD (0.8%) fuller than
 /// strict balancing would, in exchange for long descriptor runs. Zero below 128
@@ -90,16 +68,17 @@ impl Pool {
     ///   into the runtime cell. The descriptor is NOT changed and the epoch is
     ///   NOT bumped, so live handles keep serving and just start observing the
     ///   rebuild cell.
-    /// - **B** (`io_lock.read()`, concurrent with foreground): backfill each
-    ///   failed member's shadow chunklet from current survivors, one stripe
+    /// - **B** (`io_lock.read()`, concurrent with foreground): [`Backfill`] fills
+    ///   each failed member's shadow chunklet from current survivors, one stripe
     ///   batch at a time under the SHARED stripe lock, advancing the per-set
     ///   cursor. Foreground writes below the cursor write-forward to the shadow
     ///   (see `LdRaid6::write_forward`); the failed position stays `None` so
     ///   reads reconstruct as before.
-    /// - **C** (brief `manifest_lock` + `io_lock.write()`): if a shadow write or a
-    ///   survivor failed, reclaim the `Migrating` spares and return `Err`. Otherwise swap
-    ///   the descriptor to the spares (`Migrating`→`Used`, old chunklet→`Free`),
-    ///   clear the cell, and bump the epoch so handles reopen onto the spares.
+    /// - **C** (brief `manifest_lock` + `io_lock.write()`, every few seconds for the
+    ///   sets that are done): swap the descriptor to the spares (`Migrating`→`Used`,
+    ///   old chunklet→`Free`) and bump the epoch so handles reopen onto the spares.
+    ///   If a shadow write or a survivor failed, reclaim the `Migrating` spares that
+    ///   are left and return `Err`.
     fn rebuild_ld_online(&self, ld_id: LdId) -> ChunkletResult<RebuildReport> {
         // ---------------------------- Phase A ----------------------------
         let commit_a = self.manifest_lock.lock();
@@ -219,15 +198,9 @@ impl Pool {
                     copy_source: good.map(|pd| (pd.clone(), old.chunklet_index)),
                 });
             }
-            targets_by_set.push(Some(SetRebuild {
-                cursor: AtomicU64::new(0),
-                shadows,
-            }));
+            targets_by_set.push(Some(SetRebuild::new(shadows)));
         }
-        let progress = Arc::new(RebuildProgress {
-            targets_by_set,
-            aborted: AtomicBool::new(false),
-        });
+        let progress = Arc::new(RebuildProgress { targets_by_set });
 
         // Write the shadow chunklet headers + mark the spares Migrating (invisible
         // to the allocator; reclaimed at open if we crash before Phase C). The
@@ -243,20 +216,13 @@ impl Pool {
         drop(commit_a);
 
         let mut set_committed = vec![false; n_sets];
-        let result = self.backfill_and_commit_sets(
-            &runtime,
-            &desc,
-            &new_desc,
-            &pds_snapshot,
-            &pd_health,
-            &progress,
-            &mut set_committed,
-        );
+        let backfill =
+            Backfill::new(self, &runtime, &desc, &pds_snapshot, &pd_health, &progress);
+        let result = backfill.and_then(|b| b.run(&new_desc, &mut set_committed));
         if let Err(e) = result {
             // Reclaim the shadows of every set that never committed (committed sets
             // are live `Used` members now). `io_lock` first waits for the writes
             // that still forward to them.
-            progress.aborted.store(true, Ordering::Relaxed);
             let _commit = self.manifest_lock.lock();
             let _io = runtime.io_lock.write();
             *runtime.rebuild.write() = None;
@@ -303,193 +269,6 @@ impl Pool {
         Ok(())
     }
 
-    /// Phase B and C of a rebuild. On an error the caller takes the plan down;
-    /// `set_committed` tells it which sets already run on their new members.
-    #[allow(clippy::too_many_arguments)]
-    fn backfill_and_commit_sets(
-        &self,
-        runtime: &LdRuntime,
-        desc: &LdDescriptor,
-        new_desc: &LdDescriptor,
-        pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
-        pd_health: &BTreeMap<PdId, PdHealth>,
-        progress: &RebuildProgress,
-        set_committed: &mut [bool],
-    ) -> ChunkletResult<()> {
-        let n_per_set = desc.set_size as usize;
-        // The members that were healthy at the start, and the new ones.
-        let live: BTreeSet<PdId> = desc
-            .members
-            .iter()
-            .chain(&new_desc.members)
-            .map(|m| m.pd)
-            .filter(|pd_id| pds_snapshot.contains_key(pd_id))
-            .collect();
-        // ------------------- Phase B + per-set incremental commit -------------------
-        // Backfill each set from survivors, then commit THAT set right away: flip
-        // its shadows Migrating->Used, swap its members into the live descriptor,
-        // free its old members, bump the epoch. Unlike a single end-of-rebuild
-        // swap this makes `migrating_chunklets` fall set-by-set — real, observable
-        // progress instead of a flat count that looks hung for the whole (minutes-
-        // to-hours) backfill — AND makes the rebuild crash-resilient: a crash keeps
-        // every already-committed set, so only the in-flight + pending sets need
-        // re-rebuilding, not the whole LD.
-        //
-        // `committed_desc` accumulates the swapped sets; each commit writes it as
-        // the live descriptor. After a set commits, foreground reopens onto it (the
-        // set's member IS the shadow now). The rebuild cell still lists that set
-        // until the whole rebuild ends, so a foreground write to an already-
-        // committed set may redundantly write-forward the reconstructed strip to
-        // the shadow chunklet — but that chunklet is now the member itself and the
-        // bytes are identical, so it is a harmless idempotent double-write.
-        let engine: Box<dyn ReconstructEngine> = match desc.raid_level {
-            RaidLevel::Mirror => Box::new(LdMirror::open_with_health(
-                desc.clone(),
-                pds_snapshot,
-                pd_health,
-            )?),
-            RaidLevel::Raid5 => Box::new(LdRaid5::open_with_health(
-                desc.clone(),
-                pds_snapshot,
-                pd_health,
-            )?),
-            RaidLevel::Raid6 => Box::new(LdRaid6::open_with_health(
-                desc.clone(),
-                pds_snapshot,
-                pd_health,
-            )?),
-            _ => unreachable!("online rebuild only reached for redundant levels"),
-        };
-        let strip_bytes = engine.strip_bytes();
-        let stripes = engine.stripes_per_chunklet();
-        let batch_stripes = std::cmp::max(1, REBUILD_BATCH_BYTES / strip_bytes);
-        // One range buffer reused across batches, sized to a full batch so a batch
-        // is a single contiguous reconstruct-read per survivor + a single shadow
-        // write, not `batch_stripes` synchronous per-strip round-trips.
-        let mut buf = vec![0u8; (batch_stripes * strip_bytes) as usize];
-        let mut committed_desc = desc.clone();
-
-        for (set_idx, sr) in progress.targets_by_set.iter().enumerate() {
-            let Some(sr) = sr else { continue };
-            // --- backfill this set (io_lock.read + shared stripe locks) ---
-            {
-                let _io = runtime.io_lock.read();
-                let mut failed_copies = 0;
-                let mut s = 0u64;
-                while s < stripes {
-                    if progress.aborted.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let n = std::cmp::min(batch_stripes, stripes - s);
-                    let range_len = (n * strip_bytes) as usize;
-                    let base_off = s * strip_bytes;
-                    // Hold the SAME stripe locks foreground writes take, in the same
-                    // globally-sorted order, across reconstruct + shadow write +
-                    // cursor advance. The small batch bounds both hold TIME (one
-                    // range-IO round-trip) and BREADTH (`n` of 1024 buckets) so
-                    // foreground is not starved — see REBUILD_BATCH_BYTES.
-                    let keys: Vec<u64> =
-                        (s..s + n).map(|st| ((set_idx as u64) << 32) | st).collect();
-                    let _guards = runtime.stripe_locks.write_keys(&keys);
-                    // `engine` reads the members that were healthy at the start.
-                    // One that missed a write since would put its old strips into
-                    // the new members, and a new one would be no gain.
-                    if let Some(pd_id) = self.out_of_date_pd(&live) {
-                        return Err(ChunkletError::Invariant(format!(
-                            "online rebuild of LD {} aborted: PD {} failed meanwhile",
-                            desc.id, pd_id
-                        )));
-                    }
-                    for shadow in &sr.shadows {
-                        let midx = set_idx * n_per_set + shadow.pos_in_set;
-                        // A good member is copied: after a crash or a write that failed,
-                        // the parity of the stripe may not fit it. Its disk can still be
-                        // one that is drained because it does not read any more.
-                        let buf = &mut buf[..range_len];
-                        let source = shadow.copy_source.as_ref();
-                        let source = source.filter(|_| failed_copies < MAX_FAILED_COPIES);
-                        let copied = source.is_some_and(|(pd, idx)| {
-                            pd.read_chunklet_user(*idx, base_off, buf).is_ok()
-                        });
-                        if !copied {
-                            failed_copies += source.is_some() as u32;
-                            engine.reconstruct_member_strip(midx, base_off, buf)?;
-                        }
-                        let write = StripWrite {
-                            pd: shadow.pd.clone(),
-                            chunklet_index: shadow.chunklet_index,
-                            in_chunklet_off: base_off,
-                            data: buf,
-                        };
-                        if let Err(e) =
-                            with_io_class(IoClass::Maintenance, || submit_strip_writes(vec![write]))
-                        {
-                            tracing::error!(
-                                "online rebuild: shadow backfill write failed (set {} pos {}): {} — aborting",
-                                set_idx, shadow.pos_in_set, e
-                            );
-                            shadow.pd.set_unreliable();
-                            progress.aborted.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    }
-                    if progress.aborted.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    sr.cursor.store(s + n, Ordering::Release);
-                    s += n;
-                }
-                // Make this set's shadow data durable before its descriptor swap.
-                if !progress.aborted.load(Ordering::Relaxed) {
-                    for shadow in &sr.shadows {
-                        shadow.pd.sync()?;
-                    }
-                }
-            }
-            // --- commit THIS set (manifest_lock + io_lock.write, brief) ---
-            {
-                let _commit_c = self.manifest_lock.lock();
-                let _io_c = runtime.io_lock.write();
-                // Only now can no foreground write fail to reach the shadows.
-                if progress.aborted.load(Ordering::Relaxed) {
-                    return Err(ChunkletError::Invariant(format!(
-                        "online rebuild of LD {} aborted: shadow PD write failure",
-                        desc.id
-                    )));
-                }
-                // A scrub can have found that what was copied is wrong.
-                let is_good = |(pd, idx): &(Arc<PhysicalDisk>, u32)| pd.has_good_data(*idx);
-                if !sr.shadows.iter().filter_map(|s| s.copy_source.as_ref()).all(is_good) {
-                    return Err(ChunkletError::Invariant(format!(
-                        "online rebuild of LD {} aborted: a drained member is not good any more",
-                        desc.id
-                    )));
-                }
-                let base = set_idx * n_per_set;
-                let mut edits = BitmapEdits::new();
-                for shadow in &sr.shadows {
-                    let m = new_desc.members[base + shadow.pos_in_set];
-                    let old = desc.members[base + shadow.pos_in_set];
-                    committed_desc.members[base + shadow.pos_in_set] = m;
-                    edits
-                        .entry(m.pd)
-                        .or_default()
-                        .push((m.chunklet_index, ChunkletState::Used));
-                    if pds_snapshot.contains_key(&old.pd) {
-                        edits
-                            .entry(old.pd)
-                            .or_default()
-                            .push((old.chunklet_index, ChunkletState::Free));
-                    }
-                }
-                self.commit_moved_members(&committed_desc, &edits)?;
-                set_committed[set_idx] = true;
-                runtime.bump();
-            }
-        }
-        Ok(())
-    }
-
     /// Choose the replacement chunklets of a rebuild: `desc` with every failed
     /// member moved to a live, non-draining PD outside its set.
     fn plan_placement(
@@ -506,11 +285,12 @@ impl Pool {
             .map(|pd| pds_snapshot[pd].total_chunklets() / RUN_SLACK_DIVISOR)
             .min()
             .unwrap_or(0) as usize;
-        // On a nearly full pool the slack can use up the only PD a later set may
-        // move to; plain balancing then still finds the placement it always did.
+        // On a nearly full pool the first two can use up the only PD a later set may
+        // move to. The last one fails only if there is no placement at all.
         let plan = |free: &BTreeMap<PdId, Vec<u32>>| {
             plan_replacements(desc, failed_per_set, free, Some(slack))
                 .or_else(|_| plan_replacements(desc, failed_per_set, free, None))
+                .or_else(|_| plan_tight(desc, failed_per_set, free))
         };
         // One target that fails its writes fails the whole rebuild, each time.
         let mut reliable = working_free.clone();
@@ -549,6 +329,27 @@ impl Pool {
         };
         pd.write_chunklet_header(chunklet_idx, &header.encode())?;
         Ok(())
+    }
+
+    /// The LD as it is now, with each `(index, old, new)` member replaced. The LD can
+    /// have grown since a rebuild or a move of it was planned, so the descriptor of
+    /// back then must not be committed. The caller holds `manifest_lock`.
+    pub(super) fn with_moved_members(
+        &self,
+        ld_id: LdId,
+        moves: &[(usize, LdMember, LdMember)],
+    ) -> ChunkletResult<LdDescriptor> {
+        let gone = || ChunkletError::Invariant(format!("LD {ld_id} was dropped meanwhile"));
+        let mut desc = self.find_ld(ld_id).ok_or_else(gone)?;
+        for (index, old, new) in moves {
+            if desc.members.get(*index) != Some(old) {
+                return Err(ChunkletError::Invariant(format!(
+                    "member {index} of LD {ld_id} was moved meanwhile"
+                )));
+            }
+            desc.members[*index] = *new;
+        }
+        Ok(desc)
     }
 
     /// Put `new_desc`, whose moved members `edits` claims and whose old ones it
@@ -630,85 +431,6 @@ fn reclaim_uncommitted_shadows(progress: &RebuildProgress, set_committed: &[bool
     }
 }
 
-/// Place every failed member on a free chunklet of a live PD outside its set.
-/// Returns `desc` with those members rewritten and their generation bumped.
-///
-/// The PD with the most free chunklets takes each member. With `slack`, a
-/// position first tries to stay on the PD that holds its previous row, for as
-/// long as that PD is within `slack` free chunklets of the best one. Free
-/// chunklets are taken lowest index first, so staying extends one descriptor run,
-/// where strict balancing alternates between the eligible PDs and leaves one run
-/// per row. Eligibility is the same either way.
-fn plan_replacements(
-    desc: &LdDescriptor,
-    failed_per_set: &[Vec<usize>],
-    working_free: &BTreeMap<PdId, Vec<u32>>,
-    slack: Option<usize>,
-) -> ChunkletResult<LdDescriptor> {
-    let n_per_set = desc.set_size as usize;
-    let members_per_row = n_per_set * desc.row_size as usize;
-    let mut free: BTreeMap<PdId, VecDeque<u32>> = working_free
-        .iter()
-        .map(|(pd, idxs)| (*pd, idxs.iter().copied().collect()))
-        .collect();
-    let mut new_desc = desc.clone();
-    for (set_idx, failed) in failed_per_set.iter().enumerate() {
-        let base = set_idx * n_per_set;
-        let mut used_pds: Vec<PdId> = (0..n_per_set)
-            .filter(|i| !failed.contains(i))
-            .map(|i| desc.members[base + i].pd)
-            .collect();
-        for &failed_pos in failed {
-            let flat = base + failed_pos;
-            let new_gen = desc.members[flat].generation.wrapping_add(1);
-            // A run needs one generation, so a neighbour with another one is
-            // nothing to extend.
-            let run_pd = flat
-                .checked_sub(members_per_row)
-                .map(|prev| &new_desc.members[prev])
-                .filter(|prev| prev.generation == new_gen)
-                .map(|prev| prev.pd);
-            let target_pd = pick_replacement_pd(&free, &used_pds, run_pd.zip(slack))?;
-            let chunklet_index = free
-                .get_mut(&target_pd)
-                .and_then(|idxs| idxs.pop_front())
-                .expect("pick_replacement_pd returns a PD with a free chunklet");
-            used_pds.push(target_pd);
-            let m = &mut new_desc.members[flat];
-            m.pd = target_pd;
-            m.chunklet_index = chunklet_index;
-            m.generation = new_gen;
-        }
-    }
-    Ok(new_desc)
-}
-
-/// Pick a live PD that is not in `forbidden` and has at least one free
-/// chunklet: the one with the most free chunklets (most balanced), or the PD in
-/// `prefer` while it is at most that many free chunklets behind.
-fn pick_replacement_pd(
-    free: &BTreeMap<PdId, VecDeque<u32>>,
-    forbidden: &[PdId],
-    prefer: Option<(PdId, usize)>,
-) -> ChunkletResult<PdId> {
-    let eligible = || {
-        free.iter()
-            .filter(|(pd, idxs)| !forbidden.contains(pd) && !idxs.is_empty())
-    };
-    let (best, best_free) = eligible()
-        .max_by_key(|(pd, idxs)| (idxs.len(), std::cmp::Reverse(*pd)))
-        .map(|(pd, idxs)| (*pd, idxs.len()))
-        .ok_or_else(|| {
-            ChunkletError::Config("rebuild: no live PD with a free chunklet outside the set".into())
-        })?;
-    if let Some((run_pd, slack)) = prefer {
-        if eligible().any(|(pd, idxs)| *pd == run_pd && idxs.len() + slack >= best_free) {
-            return Ok(run_pd);
-        }
-    }
-    Ok(best)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +473,13 @@ mod tests {
         (counts().min().unwrap(), counts().max().unwrap())
     }
 
+    /// Per set, the positions of the members on `victim`.
+    fn lost_members(desc: &LdDescriptor, victim: PdId) -> Vec<Vec<usize>> {
+        let n = desc.set_size as usize;
+        let lost = |set: &[LdMember]| (0..n).filter(|&i| set[i].pd == victim).collect();
+        desc.members.chunks(n).map(lost).collect()
+    }
+
     /// Fail `victim` and run a rebuild of `ld_id` minus the 1 GiB copy per set:
     /// the real plan, then the real manifest commit after every 200th set.
     fn fail_and_replace(pool: &Pool, ld_id: LdId, victim: PdId, compact: bool) -> LdDescriptor {
@@ -758,11 +487,7 @@ mod tests {
         let pds = live_pds(pool);
         let desc = pool.find_ld(ld_id).unwrap();
         let n = desc.set_size as usize;
-        let failed: Vec<Vec<usize>> = desc
-            .members
-            .chunks(n)
-            .map(|set| (0..n).filter(|&i| set[i].pd == victim).collect())
-            .collect();
+        let failed = lost_members(&desc, victim);
         let new_desc = if compact {
             pool.plan_placement(&desc, &failed, &pds, &BTreeSet::new())
         } else {
@@ -817,25 +542,16 @@ mod tests {
         // Set `s` shadows chunklet `4 + s` on both PDs; set 1 needs no rebuild.
         let targets_by_set = (0..4u32)
             .map(|set| {
-                (set != 1).then(|| SetRebuild {
-                    cursor: AtomicU64::new(0),
-                    shadows: pds
-                        .iter()
-                        .enumerate()
-                        .map(|(pos_in_set, pd)| ShadowTarget {
-                            pos_in_set,
-                            pd: pd.clone(),
-                            chunklet_index: 4 + set,
-                            copy_source: None,
-                        })
-                        .collect(),
-                })
+                let shadow = |(pos_in_set, pd): (usize, &Arc<PhysicalDisk>)| ShadowTarget {
+                    pos_in_set,
+                    pd: pd.clone(),
+                    chunklet_index: 4 + set,
+                    copy_source: None,
+                };
+                (set != 1).then(|| SetRebuild::new(pds.iter().enumerate().map(shadow).collect()))
             })
             .collect();
-        let progress = RebuildProgress {
-            targets_by_set,
-            aborted: AtomicBool::new(true),
-        };
+        let progress = RebuildProgress { targets_by_set };
         let gens: Vec<u64> = pds.iter().map(|pd| pd.manifest_gen()).collect();
 
         reclaim_uncommitted_shadows(&progress, &[true, false, false, false]);
@@ -845,6 +561,29 @@ mod tests {
             use ChunkletState::{Free, Migrating};
             assert_eq!(states, [Migrating, Migrating, Free, Free]);
             assert_eq!(pd.manifest_gen(), gen + 1);
+        }
+    }
+
+    /// The layout of a pool that fills its 10 disks but for the room to lose one: a RAID6
+    /// of 7400 rows and two mirrors. Whichever disk fails, all its members find a place.
+    #[test]
+    fn a_full_pool_can_replace_any_one_pd() {
+        let dir = TempDir::new().unwrap();
+        let (pool, _) = sparse_pool(&dir, 10, 7_153);
+        let specs = [
+            LdSpec::raid6(6, 1, 7_400, 0),
+            LdSpec::mirror(2, 2, 32, 0),
+            LdSpec::mirror(2, 2, 1_024, 0),
+        ];
+        let lds = specs.map(|spec| pool.find_ld(pool.create_ld(spec).unwrap()).unwrap());
+        for victim in live_pds(&pool).into_keys() {
+            let mut pds = live_pds(&pool);
+            pds.remove(&victim);
+            for desc in &lds {
+                let failed = lost_members(desc, victim);
+                let new = pool.plan_placement(desc, &failed, &pds, &BTreeSet::new()).unwrap();
+                assert_legal(&new, &[victim]);
+            }
         }
     }
 

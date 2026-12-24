@@ -37,9 +37,9 @@ pub(crate) use stripe_lock::{StripeLockTable, STRIPE_LOCK_GROUP_SHIFT_BATCHED};
 use std::sync::Arc;
 
 use crate::error::{ChunkletError, ChunkletResult};
+use crate::io::AlignedBuf;
 use crate::pd::PhysicalDisk;
 use crate::types::{LdId, BLOCK_SIZE};
-
 
 // `StripWrite` and the cross-PD batched-write submission helper live in
 // `src/io/backend.rs` now (selectable between SyncBackend and
@@ -48,6 +48,51 @@ use crate::types::{LdId, BLOCK_SIZE};
 pub(crate) use crate::io::backend::{
     submit_strip_reads as parallel_strip_reads, submit_strip_writes_detailed, StripRead, StripWrite,
 };
+
+thread_local! {
+    static SURVIVORS: std::cell::RefCell<Option<AlignedBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Larger buffers are not kept for the next call.
+const KEPT_SURVIVOR_BYTES: usize = 4 << 20;
+
+/// Read the same range of several chunklets, all at the same time, and hand them to
+/// `use_them` in that order. What a lost strip is computed from.
+pub(crate) fn read_same_range<T>(
+    chunklets: &[(&Arc<PhysicalDisk>, u32)],
+    in_chunklet_off: u64,
+    len: usize,
+    use_them: impl FnOnce(std::slice::ChunksExact<'_, u8>) -> T,
+) -> ChunkletResult<T> {
+    let need = chunklets.len() * len;
+    if need == 0 {
+        return Ok(use_them([].chunks_exact(1)));
+    }
+    let kept = SURVIVORS.take().filter(|buf| buf.len() >= need);
+    let mut buf = match kept {
+        Some(buf) => buf,
+        None => AlignedBuf::new(need)?,
+    };
+    let bytes = &mut buf.as_mut_slice()[..need];
+    let mut reads: Vec<StripRead> = chunklets
+        .iter()
+        .zip(bytes.chunks_exact_mut(len))
+        .map(|(&(pd, chunklet_index), data)| StripRead {
+            pd: pd.clone(),
+            chunklet_index,
+            in_chunklet_off,
+            data,
+        })
+        .collect();
+    let result = parallel_strip_reads(&mut reads);
+    drop(reads);
+    let result = result.map(|()| use_them(buf.as_slice()[..need].chunks_exact(len)));
+    if buf.len() <= KEPT_SURVIVOR_BYTES {
+        SURVIVORS.set(Some(buf));
+    }
+    result
+}
 
 pub fn healthy_pd_map(
     pds: &std::collections::BTreeMap<crate::types::PdId, Arc<PhysicalDisk>>,

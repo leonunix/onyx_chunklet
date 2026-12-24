@@ -70,7 +70,6 @@
 //! XORs them together via `reconstruct_data`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::error::{ChunkletError, ChunkletResult};
@@ -342,9 +341,6 @@ impl LdRaid5 {
         let Some(progress) = guard.as_ref() else {
             return;
         };
-        if progress.aborted.load(Ordering::Relaxed) {
-            return;
-        }
         let Some(sr) = progress
             .targets_by_set
             .get(set_idx)
@@ -352,8 +348,7 @@ impl LdRaid5 {
         else {
             return;
         };
-        let set_stripe_n = strip_base / self.strip_bytes;
-        if set_stripe_n >= sr.cursor.load(Ordering::Acquire) {
+        if !sr.takes_writes_to(strip_base / self.strip_bytes) {
             return;
         }
         let prepared: Vec<_> = sr
@@ -373,11 +368,7 @@ impl LdRaid5 {
         let results = submit_strip_writes_detailed(&writes);
         for ((shadow, _), result) in prepared.iter().zip(results) {
             if let Err(e) = result {
-                tracing::error!(
-                    "online rebuild (r5): shadow write-forward failed (set {} pos {}): {} — aborting",
-                    set_idx, shadow.pos_in_set, e
-                );
-                progress.aborted.store(true, Ordering::Relaxed);
+                sr.forward_failed(set_idx, shadow, &e);
             }
         }
     }
