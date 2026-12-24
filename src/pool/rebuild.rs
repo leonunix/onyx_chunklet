@@ -1,10 +1,12 @@
 //! Pool::rebuild_ld — synchronous LD rebuild after PD failure.
 //!
-//! Walks the LD descriptor, finds members on Failed PDs, allocates
+//! Walks the LD descriptor, finds members on Failed PDs or without good data
+//! ([`Pool::is_lost`]) or on draining PDs, allocates
 //! replacement chunklets on live PDs (HA constraint: not on a PD already
 //! used by other live members of the same set), reconstructs the data
 //! via the LD's `reconstruct_member_strip` helper, and commits the new
-//! descriptor + bitmap state across all live PDs.
+//! descriptor + bitmap state across all live PDs. A member on a draining PD that has
+//! good data is copied instead, like in a rebalance.
 //!
 //! Only Mirror / Raid5 / Raid6 can be rebuilt; Plain / Raid0 fail with
 //! `Unsupported` since they have no redundancy. Raid5 can only tolerate
@@ -19,11 +21,12 @@ use crate::chunklet::ChunkletHeader;
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::backend::{submit_strip_writes, StripWrite};
 use crate::io::{with_io_class, IoClass};
-use crate::ld::descriptor::LdDescriptor;
+use crate::ld::descriptor::{LdDescriptor, LdList};
 use crate::ld::{LdMirror, LdRaid5, LdRaid6, ReconstructEngine};
 use crate::pd::PhysicalDisk;
-use crate::pool::{PdHealth, Pool, RebuildProgress, SetRebuild, ShadowTarget};
-use crate::types::{ChunkletState, LdId, LdRole, PdId, RaidLevel};
+use crate::pool::view::BitmapEdits;
+use crate::pool::{LdRuntime, PdHealth, Pool, RebuildProgress, SetRebuild, ShadowTarget};
+use crate::types::{ChunkletState, LdId, LdMember, LdRole, PdId, RaidLevel};
 
 /// Batch size for the online-rebuild backfill: how many contiguous strips a
 /// single stripe-lock acquisition covers, reconstructed with one range read
@@ -40,6 +43,10 @@ use crate::types::{ChunkletState, LdId, LdRole, PdId, RaidLevel};
 /// synchronous, so a batch held ~256 buckets for ~25 ms and devastated
 /// foreground writes.)
 const REBUILD_BATCH_BYTES: u64 = 256 * 1024;
+
+/// Failed reads of the drained members of a set after which the rest of them is
+/// reconstructed. On a dying disk each one can take its whole timeout.
+const MAX_FAILED_COPIES: u32 = 8;
 
 /// A rebuild may leave a target PD this fraction of a PD (0.8%) fuller than
 /// strict balancing would, in exchange for long descriptor runs. Zero below 128
@@ -89,8 +96,8 @@ impl Pool {
     ///   cursor. Foreground writes below the cursor write-forward to the shadow
     ///   (see `LdRaid6::write_forward`); the failed position stays `None` so
     ///   reads reconstruct as before.
-    /// - **C** (brief `manifest_lock` + `io_lock.write()`): if a shadow write
-    ///   failed, reclaim the `Migrating` spares and return `Err`. Otherwise swap
+    /// - **C** (brief `manifest_lock` + `io_lock.write()`): if a shadow write or a
+    ///   survivor failed, reclaim the `Migrating` spares and return `Err`. Otherwise swap
     ///   the descriptor to the spares (`Migrating`→`Used`, old chunklet→`Free`),
     ///   clear the cell, and bump the epoch so handles reopen onto the spares.
     fn rebuild_ld_online(&self, ld_id: LdId) -> ChunkletResult<RebuildReport> {
@@ -127,32 +134,15 @@ impl Pool {
             .pds
             .iter()
             .filter(|(pd_id, _)| pd_health.get(pd_id) != Some(&PdHealth::Failed))
+            .filter(|(_, pd)| !pd.is_out_of_date())
             .map(|(pd_id, pd)| (*pd_id, pd.clone()))
             .collect();
         let draining = self.state.read().draining.clone();
 
-        // Identify members needing rebuild per set (same rule as blocking).
-        let member_needs_rebuild = |m: &crate::types::LdMember| -> ChunkletResult<bool> {
-            if draining.contains(&m.pd) {
-                return Ok(true);
-            }
-            match pd_health.get(&m.pd) {
-                Some(PdHealth::Failed) => Ok(true),
-                Some(PdHealth::Healthy) => {
-                    let pd = pds_snapshot.get(&m.pd).ok_or_else(|| {
-                        ChunkletError::Invariant(format!(
-                            "PD {} health=Healthy but missing from pds map",
-                            m.pd
-                        ))
-                    })?;
-                    Ok(matches!(
-                        pd.chunklet_state(m.chunklet_index)?,
-                        ChunkletState::Bad
-                    ))
-                }
-                None => Ok(true),
-            }
-        };
+        // Identify members needing rebuild per set. `io_lock` keeps writes out, so
+        // the answer stands until the end of Phase A.
+        let member_needs_rebuild =
+            |m: &LdMember| draining.contains(&m.pd) || self.is_lost(m);
         let n_per_set = desc.set_size as usize;
         let n_sets = (desc.row_size as usize) * (desc.num_rows as usize);
         let mut failed_per_set: Vec<Vec<usize>> = vec![Vec::new(); n_sets];
@@ -160,7 +150,7 @@ impl Pool {
         for set_idx in 0..n_sets {
             let base = set_idx * n_per_set;
             for pos in 0..n_per_set {
-                if member_needs_rebuild(&desc.members[base + pos])? {
+                if member_needs_rebuild(&desc.members[base + pos]) {
                     failed_per_set[set_idx].push(pos);
                     total_failed += 1;
                 }
@@ -173,12 +163,7 @@ impl Pool {
                 skipped: true,
             });
         }
-        let max_failed_per_set = match desc.raid_level {
-            RaidLevel::Mirror => n_per_set - 1, // must keep >= 1 copy
-            RaidLevel::Raid5 => 1,
-            RaidLevel::Raid6 => 2,
-            _ => 0,
-        };
+        let max_failed_per_set = desc.raid_level.tolerance(n_per_set);
         for (set_idx, failed) in failed_per_set.iter().enumerate() {
             if failed.len() > max_failed_per_set {
                 return Err(ChunkletError::Invariant(format!(
@@ -209,26 +194,6 @@ impl Pool {
             }
         }
 
-        // Write the shadow chunklet headers + mark the spares Migrating (invisible
-        // to the allocator; reclaimed at open if we crash before Phase C). The
-        // descriptor still names the OLD failed members, so foreground stays
-        // degraded (reads reconstruct) until Phase C swaps.
-        for (pd_id, allocs) in &new_alloc_by_pd {
-            let pd = pds_snapshot
-                .get(pd_id)
-                .ok_or_else(|| ChunkletError::Invariant(format!("shadow PD {} missing", pd_id)))?;
-            for (chunklet_idx, role, gen) in allocs {
-                self.write_header(pd, *chunklet_idx, new_desc.id, *role, *gen)?;
-            }
-            let idxs: Vec<u32> = allocs.iter().map(|(i, _, _)| *i).collect();
-            pd.commit_manifest(move |_body, bitmap| {
-                for i in &idxs {
-                    bitmap.set(*i, ChunkletState::Migrating)?;
-                }
-                Ok(())
-            })?;
-        }
-
         // Build + install the rebuild plan cell. targets_by_set[s] carries the
         // shadow targets for set s (aligned to failed positions in new_desc).
         let mut targets_by_set: Vec<Option<SetRebuild>> = Vec::with_capacity(n_sets);
@@ -244,12 +209,14 @@ impl Pool {
                 let pd = pds_snapshot.get(&m.pd).ok_or_else(|| {
                     ChunkletError::Invariant(format!("shadow PD {} missing", m.pd))
                 })?;
+                let old = desc.members[base + pos];
+                let good = pds_snapshot.get(&old.pd).filter(|_| !self.is_lost(&old));
                 shadows.push(ShadowTarget {
                     pos_in_set: pos,
                     pd: pd.clone(),
                     chunklet_index: m.chunklet_index,
-                    // Rebuild reconstructs from survivors; no copy source.
-                    copy_source: None,
+                    // On a PD that is drained.
+                    copy_source: good.map(|pd| (pd.clone(), old.chunklet_index)),
                 });
             }
             targets_by_set.push(Some(SetRebuild {
@@ -261,11 +228,103 @@ impl Pool {
             targets_by_set,
             aborted: AtomicBool::new(false),
         });
+
+        // Write the shadow chunklet headers + mark the spares Migrating (invisible
+        // to the allocator; reclaimed at open if we crash before Phase C). The
+        // descriptor still names the OLD failed members, so foreground stays
+        // degraded (reads reconstruct) until Phase C swaps.
+        if let Err(e) = self.claim_shadows(new_desc.id, &new_alloc_by_pd, &pds_snapshot) {
+            reclaim_uncommitted_shadows(&progress, &[]);
+            return Err(e);
+        }
         *runtime.rebuild.write() = Some(progress.clone());
 
         drop(io_a);
         drop(commit_a);
 
+        let mut set_committed = vec![false; n_sets];
+        let result = self.backfill_and_commit_sets(
+            &runtime,
+            &desc,
+            &new_desc,
+            &pds_snapshot,
+            &pd_health,
+            &progress,
+            &mut set_committed,
+        );
+        if let Err(e) = result {
+            // Reclaim the shadows of every set that never committed (committed sets
+            // are live `Used` members now). `io_lock` first waits for the writes
+            // that still forward to them.
+            progress.aborted.store(true, Ordering::Relaxed);
+            let _commit = self.manifest_lock.lock();
+            let _io = runtime.io_lock.write();
+            *runtime.rebuild.write() = None;
+            reclaim_uncommitted_shadows(&progress, &set_committed);
+            return Err(e);
+        }
+        *runtime.rebuild.write() = None;
+
+        Ok(RebuildReport {
+            ld_id,
+            rebuilt_members: total_failed,
+            skipped: false,
+        })
+    }
+
+    /// Phase A of a rebuild or a move: write the headers of the chunklets it moves members
+    /// to and mark them `Migrating`.
+    pub(super) fn claim_shadows(
+        &self,
+        ld_id: LdId,
+        new_alloc_by_pd: &BTreeMap<PdId, Vec<(u32, LdRole, u8)>>,
+        pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
+    ) -> ChunkletResult<()> {
+        for (pd_id, allocs) in new_alloc_by_pd {
+            let pd = pds_snapshot
+                .get(pd_id)
+                .ok_or_else(|| ChunkletError::Invariant(format!("shadow PD {} missing", pd_id)))?;
+            let headers = allocs.iter().try_for_each(|(chunklet_idx, role, gen)| {
+                self.write_header(pd, *chunklet_idx, ld_id, *role, *gen)
+            });
+            let claimed = headers.and_then(|()| {
+                self.commit_on_pd(pd, |_body, bitmap| {
+                    for (idx, _, _) in allocs {
+                        bitmap.set(*idx, ChunkletState::Migrating)?;
+                    }
+                    Ok(())
+                })
+            });
+            if claimed.is_err() {
+                pd.set_unreliable();
+            }
+            claimed?;
+        }
+        Ok(())
+    }
+
+    /// Phase B and C of a rebuild. On an error the caller takes the plan down;
+    /// `set_committed` tells it which sets already run on their new members.
+    #[allow(clippy::too_many_arguments)]
+    fn backfill_and_commit_sets(
+        &self,
+        runtime: &LdRuntime,
+        desc: &LdDescriptor,
+        new_desc: &LdDescriptor,
+        pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
+        pd_health: &BTreeMap<PdId, PdHealth>,
+        progress: &RebuildProgress,
+        set_committed: &mut [bool],
+    ) -> ChunkletResult<()> {
+        let n_per_set = desc.set_size as usize;
+        // The members that were healthy at the start, and the new ones.
+        let live: BTreeSet<PdId> = desc
+            .members
+            .iter()
+            .chain(&new_desc.members)
+            .map(|m| m.pd)
+            .filter(|pd_id| pds_snapshot.contains_key(pd_id))
+            .collect();
         // ------------------- Phase B + per-set incremental commit -------------------
         // Backfill each set from survivors, then commit THAT set right away: flip
         // its shadows Migrating->Used, swap its members into the live descriptor,
@@ -286,18 +345,18 @@ impl Pool {
         let engine: Box<dyn ReconstructEngine> = match desc.raid_level {
             RaidLevel::Mirror => Box::new(LdMirror::open_with_health(
                 desc.clone(),
-                &pds_snapshot,
-                &pd_health,
+                pds_snapshot,
+                pd_health,
             )?),
             RaidLevel::Raid5 => Box::new(LdRaid5::open_with_health(
                 desc.clone(),
-                &pds_snapshot,
-                &pd_health,
+                pds_snapshot,
+                pd_health,
             )?),
             RaidLevel::Raid6 => Box::new(LdRaid6::open_with_health(
                 desc.clone(),
-                &pds_snapshot,
-                &pd_health,
+                pds_snapshot,
+                pd_health,
             )?),
             _ => unreachable!("online rebuild only reached for redundant levels"),
         };
@@ -309,15 +368,13 @@ impl Pool {
         // write, not `batch_stripes` synchronous per-strip round-trips.
         let mut buf = vec![0u8; (batch_stripes * strip_bytes) as usize];
         let mut committed_desc = desc.clone();
-        let mut set_committed = vec![false; n_sets];
 
-        for set_idx in 0..n_sets {
-            let Some(sr) = progress.targets_by_set[set_idx].as_ref() else {
-                continue;
-            };
+        for (set_idx, sr) in progress.targets_by_set.iter().enumerate() {
+            let Some(sr) = sr else { continue };
             // --- backfill this set (io_lock.read + shared stripe locks) ---
             {
                 let _io = runtime.io_lock.read();
+                let mut failed_copies = 0;
                 let mut s = 0u64;
                 while s < stripes {
                     if progress.aborted.load(Ordering::Relaxed) {
@@ -334,14 +391,35 @@ impl Pool {
                     let keys: Vec<u64> =
                         (s..s + n).map(|st| ((set_idx as u64) << 32) | st).collect();
                     let _guards = runtime.stripe_locks.write_keys(&keys);
+                    // `engine` reads the members that were healthy at the start.
+                    // One that missed a write since would put its old strips into
+                    // the new members, and a new one would be no gain.
+                    if let Some(pd_id) = self.out_of_date_pd(&live) {
+                        return Err(ChunkletError::Invariant(format!(
+                            "online rebuild of LD {} aborted: PD {} failed meanwhile",
+                            desc.id, pd_id
+                        )));
+                    }
                     for shadow in &sr.shadows {
                         let midx = set_idx * n_per_set + shadow.pos_in_set;
-                        engine.reconstruct_member_strip(midx, base_off, &mut buf[..range_len])?;
+                        // A good member is copied: after a crash or a write that failed,
+                        // the parity of the stripe may not fit it. Its disk can still be
+                        // one that is drained because it does not read any more.
+                        let buf = &mut buf[..range_len];
+                        let source = shadow.copy_source.as_ref();
+                        let source = source.filter(|_| failed_copies < MAX_FAILED_COPIES);
+                        let copied = source.is_some_and(|(pd, idx)| {
+                            pd.read_chunklet_user(*idx, base_off, buf).is_ok()
+                        });
+                        if !copied {
+                            failed_copies += source.is_some() as u32;
+                            engine.reconstruct_member_strip(midx, base_off, buf)?;
+                        }
                         let write = StripWrite {
                             pd: shadow.pd.clone(),
                             chunklet_index: shadow.chunklet_index,
                             in_chunklet_off: base_off,
-                            data: &buf[..range_len],
+                            data: buf,
                         };
                         if let Err(e) =
                             with_io_class(IoClass::Maintenance, || submit_strip_writes(vec![write]))
@@ -350,6 +428,7 @@ impl Pool {
                                 "online rebuild: shadow backfill write failed (set {} pos {}): {} — aborting",
                                 set_idx, shadow.pos_in_set, e
                             );
+                            shadow.pd.set_unreliable();
                             progress.aborted.store(true, Ordering::Relaxed);
                             break;
                         }
@@ -367,63 +446,48 @@ impl Pool {
                     }
                 }
             }
-            if progress.aborted.load(Ordering::Relaxed) {
-                break;
-            }
             // --- commit THIS set (manifest_lock + io_lock.write, brief) ---
             {
                 let _commit_c = self.manifest_lock.lock();
                 let _io_c = runtime.io_lock.write();
+                // Only now can no foreground write fail to reach the shadows.
+                if progress.aborted.load(Ordering::Relaxed) {
+                    return Err(ChunkletError::Invariant(format!(
+                        "online rebuild of LD {} aborted: shadow PD write failure",
+                        desc.id
+                    )));
+                }
+                // A scrub can have found that what was copied is wrong.
+                let is_good = |(pd, idx): &(Arc<PhysicalDisk>, u32)| pd.has_good_data(*idx);
+                if !sr.shadows.iter().filter_map(|s| s.copy_source.as_ref()).all(is_good) {
+                    return Err(ChunkletError::Invariant(format!(
+                        "online rebuild of LD {} aborted: a drained member is not good any more",
+                        desc.id
+                    )));
+                }
                 let base = set_idx * n_per_set;
-                let mut set_alloc: BTreeMap<PdId, Vec<(u32, LdRole, u8)>> = BTreeMap::new();
-                let mut set_freed: BTreeMap<PdId, Vec<u32>> = BTreeMap::new();
+                let mut edits = BitmapEdits::new();
                 for shadow in &sr.shadows {
                     let m = new_desc.members[base + shadow.pos_in_set];
-                    set_alloc.entry(m.pd).or_default().push((
-                        m.chunklet_index,
-                        m.role,
-                        m.generation,
-                    ));
-                    committed_desc.members[base + shadow.pos_in_set] = m;
                     let old = desc.members[base + shadow.pos_in_set];
+                    committed_desc.members[base + shadow.pos_in_set] = m;
+                    edits
+                        .entry(m.pd)
+                        .or_default()
+                        .push((m.chunklet_index, ChunkletState::Used));
                     if pds_snapshot.contains_key(&old.pd) {
-                        set_freed
+                        edits
                             .entry(old.pd)
                             .or_default()
-                            .push(old.chunklet_index);
+                            .push((old.chunklet_index, ChunkletState::Free));
                     }
                 }
-                // Clear the cell + reclaim not-yet-committed shadows on a torn
-                // cross-PD commit (already-committed sets stay live; a torn commit's
-                // Migrating leftovers are reconciled at next open).
-                if let Err(e) =
-                    self.commit_rebuild(&committed_desc, &set_alloc, &set_freed, &pds_snapshot)
-                {
-                    *runtime.rebuild.write() = None;
-                    reclaim_uncommitted_shadows(&progress, &set_committed);
-                    return Err(e);
-                }
+                self.commit_moved_members(&committed_desc, &edits)?;
                 set_committed[set_idx] = true;
                 runtime.bump();
             }
         }
-
-        // Teardown: clear the cell. On backfill abort, reclaim the shadows of every
-        // set that never committed (committed sets are live `Used` members now).
-        *runtime.rebuild.write() = None;
-        if progress.aborted.load(Ordering::Relaxed) {
-            reclaim_uncommitted_shadows(&progress, &set_committed);
-            return Err(ChunkletError::Invariant(format!(
-                "online rebuild of LD {} aborted: shadow PD write failure",
-                ld_id
-            )));
-        }
-
-        Ok(RebuildReport {
-            ld_id,
-            rebuilt_members: total_failed,
-            skipped: false,
-        })
+        Ok(())
     }
 
     /// Choose the replacement chunklets of a rebuild: `desc` with every failed
@@ -444,8 +508,14 @@ impl Pool {
             .unwrap_or(0) as usize;
         // On a nearly full pool the slack can use up the only PD a later set may
         // move to; plain balancing then still finds the placement it always did.
-        plan_replacements(desc, failed_per_set, &working_free, Some(slack))
-            .or_else(|_| plan_replacements(desc, failed_per_set, &working_free, None))
+        let plan = |free: &BTreeMap<PdId, Vec<u32>>| {
+            plan_replacements(desc, failed_per_set, free, Some(slack))
+                .or_else(|_| plan_replacements(desc, failed_per_set, free, None))
+        };
+        // One target that fails its writes fails the whole rebuild, each time.
+        let mut reliable = working_free.clone();
+        reliable.retain(|pd, _| !pds_snapshot[pd].is_unreliable());
+        plan(&reliable).or_else(|_| plan(&working_free))
     }
 
     /// Snapshot per-live-PD free chunklet index lists. Spare-state chunklets
@@ -481,51 +551,57 @@ impl Pool {
         Ok(())
     }
 
-    pub(super) fn commit_rebuild(
+    /// Put `new_desc`, whose moved members `edits` claims and whose old ones it
+    /// frees, on disk and publish it. Fails if one of the new members is on a PD
+    /// that missed a write or failed since it was chosen. The caller holds
+    /// `manifest_lock` and the LD's `io_lock`, and bumps the epoch.
+    pub(super) fn commit_moved_members(
         &self,
         new_desc: &LdDescriptor,
-        new_alloc_by_pd: &BTreeMap<PdId, Vec<(u32, LdRole, u8)>>,
-        freed_by_pd: &BTreeMap<PdId, Vec<u32>>,
-        pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
+        edits: &BitmapEdits,
     ) -> ChunkletResult<()> {
-        // Encode the next descriptor without publishing it in memory until
-        // every live PD has committed. Existing handles keep seeing the old
-        // epoch while rebuild holds the LD runtime write lock.
-        let new_ld_bytes = {
-            let s = self.state.read();
-            let mut next = s.ld_list.clone();
-            next.upsert(new_desc.clone());
-            next.encode()?
+        let claims = |(_, edits): &(&PdId, &Vec<(u32, ChunkletState)>)| {
+            edits.iter().any(|(_, state)| *state == ChunkletState::Used)
         };
-
-        for (pd_id, pd) in pds_snapshot {
-            let owned = new_alloc_by_pd.get(pd_id).cloned().unwrap_or_default();
-            let freed = freed_by_pd.get(pd_id).cloned().unwrap_or_default();
-            let new_ld_bytes_v = new_ld_bytes.clone();
-            pd.commit_manifest(move |body, bitmap| {
-                // New chunklets allocated on this PD: Free -> Used.
-                for (idx, _role, _gen) in &owned {
-                    bitmap.set(*idx, ChunkletState::Used)?;
-                }
-                // Old chunklets migrated AWAY from this PD: Used (or Bad)
-                // -> Free. Same atomic commit ensures bitmap accounting is
-                // consistent with the descriptor swap.
-                for idx in &freed {
-                    bitmap.set(*idx, ChunkletState::Free)?;
-                }
-                body.ld_list_bytes = new_ld_bytes_v;
-                Ok(())
-            })?;
-        }
-        self.state.write().ld_list.upsert(new_desc.clone());
+        let new: BTreeSet<PdId> = edits.iter().filter(claims).map(|(pd_id, _)| *pd_id).collect();
+        // One step for the writers. Those before it are seen here, and those after
+        // it do not give up a PD that the new members need.
+        let failed = self.faults.unrecorded.update(|_| {
+            self.state.write().next_ld = Some(new_desc.clone());
+            self.out_of_date_pd(&new)
+        });
+        let committed = match failed {
+            Some(pd_id) => Err(ChunkletError::Invariant(format!(
+                "move of members of LD {} aborted: PD {} failed meanwhile",
+                new_desc.id, pd_id
+            ))),
+            None => self.commit_ld_list_with(new_desc, edits),
+        };
+        let mut s = self.state.write();
+        s.next_ld = None;
+        s.ld_list = committed?;
         Ok(())
+    }
+
+    fn commit_ld_list_with(
+        &self,
+        desc: &LdDescriptor,
+        edits: &BitmapEdits,
+    ) -> ChunkletResult<LdList> {
+        let mut view = self.current_view()?;
+        let mut next = self.state.read().ld_list.clone();
+        next.upsert(desc.clone());
+        view.ld_list = next.encode()?;
+        self.commit_view(&view, edits, None)?;
+        Ok(next)
     }
 }
 
 /// Free (`Migrating`->`Free`) the shadow chunklets of every set that did NOT
 /// commit during a per-set online rebuild. Committed sets' shadows are live
 /// `Used` members and must never be touched. Best-effort: a failed reclaim is
-/// swept up by `reclaim_orphan_migrating` at the next open.
+/// swept up by `reclaim_orphan_migrating` at the next open. The caller holds
+/// `manifest_lock`.
 fn reclaim_uncommitted_shadows(progress: &RebuildProgress, set_committed: &[bool]) {
     let mut by_pd: BTreeMap<PdId, (&Arc<PhysicalDisk>, Vec<u32>)> = BTreeMap::new();
     for (set_idx, sr) in progress.targets_by_set.iter().enumerate() {
@@ -544,7 +620,10 @@ fn reclaim_uncommitted_shadows(progress: &RebuildProgress, set_committed: &[bool
     for (pd, indices) in by_pd.values() {
         let _ = pd.commit_manifest(|_body, bitmap| {
             for &idx in indices {
-                bitmap.set(idx, ChunkletState::Free)?;
+                // Not so if marking them is what failed.
+                if bitmap.get(idx)? == ChunkletState::Migrating {
+                    bitmap.set(idx, ChunkletState::Free)?;
+                }
             }
             Ok(())
         });
@@ -693,7 +772,7 @@ mod tests {
         .unwrap();
 
         let mut committed = desc.clone();
-        let mut alloc: BTreeMap<PdId, Vec<(u32, LdRole, u8)>> = BTreeMap::new();
+        let mut alloc = BitmapEdits::new();
         for (set_idx, failed) in failed.iter().enumerate() {
             for &pos in failed {
                 let m = new_desc.members[set_idx * n + pos];
@@ -701,11 +780,10 @@ mod tests {
                 alloc
                     .entry(m.pd)
                     .or_default()
-                    .push((m.chunklet_index, m.role, m.generation));
+                    .push((m.chunklet_index, ChunkletState::Used));
             }
             if set_idx % 200 == 199 || set_idx + 1 == new_desc.members.len() / n {
-                pool.commit_rebuild(&committed, &alloc, &BTreeMap::new(), &pds)
-                    .unwrap();
+                pool.commit_moved_members(&committed, &alloc).unwrap();
                 alloc.clear();
             }
         }
@@ -849,15 +927,14 @@ mod tests {
             members,
         };
         assert!(desc.encoded_len() > 4 * 64 * 1024);
-        let mut alloc: BTreeMap<PdId, Vec<(u32, LdRole, u8)>> = BTreeMap::new();
+        let mut alloc = BitmapEdits::new();
         for m in &desc.members {
             alloc
                 .entry(m.pd)
                 .or_default()
-                .push((m.chunklet_index, m.role, 0));
+                .push((m.chunklet_index, ChunkletState::Used));
         }
-        pool.commit_rebuild(&desc, &alloc, &BTreeMap::new(), &live_pds(&pool))
-            .unwrap();
+        pool.commit_moved_members(&desc, &alloc).unwrap();
         drop(pool);
 
         let pool = reopen(&paths);

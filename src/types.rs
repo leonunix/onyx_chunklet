@@ -231,6 +231,16 @@ impl RaidLevel {
             ))),
         }
     }
+
+    /// Members that a set of `set_size` can lose and still have all its data.
+    pub fn tolerance(self, set_size: usize) -> usize {
+        match self {
+            Self::Plain | Self::Raid0 => 0,
+            Self::Mirror => set_size.saturating_sub(1),
+            Self::Raid5 => 1,
+            Self::Raid6 => 2,
+        }
+    }
 }
 
 /// Role of a chunklet within an LD's RAID set.

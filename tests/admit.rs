@@ -183,8 +183,9 @@ fn failed_but_attached_pd_stays_failed_across_admit_and_reopen() {
     let ids: Vec<PdId> = pool.list_pds().iter().map(|i| i.pd_id).collect();
     pool.drain_pd(ids[0]).unwrap();
     drop(pool);
-    // PD 4 is away while PD 2 is failed, so it comes back with an older list,
-    // and then collects more commits of its own than any other PD.
+    // PD 4 is away while PD 2 is failed, so it comes back with an older list. The
+    // open gives it the current one, before it collects more commits of its own
+    // than any other PD.
     let pool = open_subset(&paths, &[4]);
     pool.mark_pd_failed(ids[2]).unwrap();
     let before = pd_list(&pool);
@@ -196,7 +197,7 @@ fn failed_but_attached_pd_stays_failed_across_admit_and_reopen() {
     for _ in 0..10 {
         returned.commit_manifest(|_, _| Ok(())).unwrap();
     }
-    assert_eq!(returned.snapshot().0.pd_list[2].flags, 0);
+    assert_eq!(returned.snapshot().0.pd_list, before);
     drop(returned);
 
     paths.push(dir.path().join("new"));

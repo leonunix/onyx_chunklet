@@ -7,7 +7,8 @@
 
 pub mod fault;
 
-use std::path::PathBuf;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use onyx_chunklet::io::{IoBackendKind, RawDevice};
@@ -91,4 +92,30 @@ pub fn path_for_member(pool: &Pool, paths: &[PathBuf], member_idx: usize) -> usi
         .iter()
         .position(|p| pool.pd(pd_id).unwrap().path() == p)
         .unwrap()
+}
+
+/// Every open handle of this process on `disk` fails to write from now on.
+pub fn make_read_only(disk: &Path) {
+    replace_handles(disk, &std::fs::File::open(disk).unwrap());
+}
+
+/// Undo [`make_read_only`].
+pub fn make_writable(disk: &Path) {
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(disk);
+    replace_handles(disk, &file.unwrap());
+}
+
+fn replace_handles(disk: &Path, new: &std::fs::File) {
+    let open: Vec<i32> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == *disk))
+        .map(|fd| fd.file_name().to_str().unwrap().parse().unwrap())
+        .filter(|fd| *fd != new.as_raw_fd())
+        .collect();
+    assert!(!open.is_empty());
+    for fd in open {
+        // SAFETY: both are open, and the owner of `fd` goes on with the new file.
+        assert!(unsafe { libc::dup2(new.as_raw_fd(), fd) } >= 0);
+    }
 }

@@ -55,9 +55,10 @@ impl Bitmap {
         self.states.iter().filter(|&&b| b == needle).count() as u32
     }
 
-    /// Encode to the fixed 256 KiB on-disk slot bytes.
-    pub fn encode(&self) -> [u8; BITMAP_SLOT_BYTES as usize] {
-        let mut out = [0u8; BITMAP_SLOT_BYTES as usize];
+    /// Encode to the fixed 256 KiB on-disk slot bytes. On the heap: writes commit
+    /// too when a disk fails, and may do so on a small stack.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![0u8; BITMAP_SLOT_BYTES as usize];
         out[..self.states.len()].copy_from_slice(&self.states);
         out
     }

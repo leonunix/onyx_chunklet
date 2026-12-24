@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::pool::ld_ops::LdSpec;
+use crate::pool::view::BitmapEdits;
 use crate::pool::Pool;
 use crate::types::{CpgId, HaDomain, LdId, RaidLevel};
 
@@ -243,46 +244,33 @@ impl Pool {
             strip_size_log2: spec.strip_size_log2,
             ha_domain: spec.ha_domain,
         };
-        let new_bytes = {
-            let mut s = self.state.write();
-            // Reject duplicate names — that's an admin foot-gun.
-            if s.cpg_list.find_by_name(&desc.name).is_some() {
-                return Err(ChunkletError::Config(format!(
-                    "CPG name '{}' already in use",
-                    desc.name
-                )));
-            }
-            s.cpg_list.upsert(desc.clone());
-            s.cpg_list.encode()?
-        };
-        let pds_snapshot = self.state.read().pds.clone();
-        for (_pd_id, pd) in &pds_snapshot {
-            let nb = new_bytes.clone();
-            pd.commit_manifest(move |body, _bm| {
-                body.cpg_list_bytes = nb;
-                Ok(())
-            })?;
+        let mut next = self.state.read().cpg_list.clone();
+        // Reject duplicate names — that's an admin foot-gun.
+        if next.find_by_name(&desc.name).is_some() {
+            return Err(ChunkletError::Config(format!(
+                "CPG name '{}' already in use",
+                desc.name
+            )));
         }
+        next.upsert(desc);
+        self.commit_cpg_list(next)?;
         Ok(new_id)
     }
 
     pub fn drop_cpg(&self, id: CpgId) -> ChunkletResult<()> {
         let _commit = self.manifest_lock.lock();
-        let new_bytes = {
-            let mut s = self.state.write();
-            if s.cpg_list.remove(id).is_none() {
-                return Err(ChunkletError::Invariant(format!("CPG {} not found", id)));
-            }
-            s.cpg_list.encode()?
-        };
-        let pds_snapshot = self.state.read().pds.clone();
-        for (_pd_id, pd) in &pds_snapshot {
-            let nb = new_bytes.clone();
-            pd.commit_manifest(move |body, _bm| {
-                body.cpg_list_bytes = nb;
-                Ok(())
-            })?;
+        let mut next = self.state.read().cpg_list.clone();
+        if next.remove(id).is_none() {
+            return Err(ChunkletError::Invariant(format!("CPG {} not found", id)));
         }
+        self.commit_cpg_list(next)
+    }
+
+    fn commit_cpg_list(&self, next: CpgList) -> ChunkletResult<()> {
+        let mut view = self.current_view()?;
+        view.cpg_list = next.encode()?;
+        self.commit_view(&view, &BitmapEdits::new(), None)?;
+        self.state.write().cpg_list = next;
         Ok(())
     }
 

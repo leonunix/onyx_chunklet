@@ -1,4 +1,5 @@
-//! Reverse bitmap reconciliation — reclaim `Used`-but-unreferenced chunklets.
+//! Reverse bitmap reconciliation — reclaim `Used` (or `Bad`) but unreferenced
+//! chunklets.
 //!
 //! # Responsibility
 //!
@@ -13,18 +14,18 @@
 //! # Authority requirement (load-bearing correctness invariant)
 //!
 //! We free a chunklet iff `(pd, idx)` is absent from the authoritative live
-//! descriptor set. That set is only authoritative when the pool is COMPLETE
-//! (every declared PD present). If a truly-newer descriptor lived on a PD that
-//! is currently *missing*, the in-memory `ld_list` (highest gen among *present*
-//! PDs — see `open_with_missing`) could be stale, and a `Used` chunklet on a
-//! present PD might be referenced by that absent descriptor. Freeing it then =
-//! data loss. Therefore:
+//! descriptor set. The rules in `view.rs` make the in-memory `ld_list` that set
+//! on any pool that opens. Should they ever fail, a descriptor on a PD that is
+//! currently *missing* could reference the chunklet, and freeing it would be data
+//! loss. So we only free when the pool is COMPLETE (every declared PD present):
 //!   - the online [`Pool::fsck`] skips (reclaims nothing) if ANY PD is missing
 //!     or draining;
 //!   - the open-time hook runs ONLY from `Pool::open` (strict; declared ==
 //!     actual ⇒ no missing PD), NEVER from `open_with_missing`.
 //! Administratively-`Failed` but PRESENT PDs do NOT block reclaim — recovering
-//! their stale (already-rebuilt-away) `Used` chunklets is the whole point.
+//! their stale (already-rebuilt-away) `Used` chunklets is the whole point. Those
+//! that missed changes of the pool's lists are skipped: they take no commits
+//! until `reintegrate_wipe` makes them blank.
 //!
 //! # Concurrency
 //!
@@ -83,13 +84,14 @@ pub(crate) fn reverse_reconcile_bitmaps(
         let (_, bitmap, _) = pd.snapshot();
         let mut orphans: Vec<u32> = Vec::new();
         for idx in 0..bitmap.len() {
-            if !matches!(bitmap.get(idx), Ok(ChunkletState::Used)) {
+            // `Bad` is about the data, which nobody has a use for.
+            if !matches!(bitmap.get(idx), Ok(ChunkletState::Used | ChunkletState::Bad)) {
                 continue;
             }
             if referenced.contains(&(*pd_id, idx)) {
                 continue;
             }
-            // Used + unreferenced = candidate orphan. Header cross-check is
+            // In use + unreferenced = candidate orphan. Header cross-check is
             // defense-in-depth: veto ONLY if the on-disk header proves this
             // chunklet still belongs to a live LD that references THIS (pd,idx).
             // With an authoritative ld_list + a held snapshot that never fires,
@@ -97,7 +99,7 @@ pub(crate) fn reverse_reconcile_bitmaps(
             // referenced set that disagreed with the durable header.
             if header_vetoes_reclaim(pd, idx, ld_list) {
                 tracing::warn!(
-                    "fsck: PD {} chunklet {} is Used+unreferenced yet its header claims a live owner referencing it; leaving as-is",
+                    "fsck: PD {} chunklet {} is unreferenced yet its header claims a live owner referencing it; leaving as-is",
                     pd_id,
                     idx
                 );
@@ -117,7 +119,7 @@ pub(crate) fn reverse_reconcile_bitmaps(
             Ok(())
         })?;
         tracing::warn!(
-            "fsck: reclaimed {} Used-but-unreferenced (orphan) chunklets on PD {} -> Free",
+            "fsck: reclaimed {} unreferenced (orphan) chunklets on PD {} -> Free",
             n,
             pd_id
         );
@@ -164,11 +166,9 @@ impl Pool {
             let s = self.state.read();
             let has_missing = s.pd_seq_to_id.values().any(|id| !s.pds.contains_key(id));
             let has_draining = !s.draining.is_empty();
-            (
-                s.ld_list.clone(),
-                s.pds.clone(),
-                has_missing || has_draining,
-            )
+            let mut pds = s.pds.clone();
+            pds.retain(|_, pd| !pd.is_behind());
+            (s.ld_list.clone(), pds, has_missing || has_draining)
         };
         if skip {
             return Ok(FsckReport {

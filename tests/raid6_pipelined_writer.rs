@@ -5,7 +5,7 @@
 //! computed relative to its siblings' submission — never what is written. The
 //! interesting failure modes are all bookkeeping: a segment's strips handed out
 //! twice, a result attributed to the wrong op (which would make
-//! `absorb_degraded` blame the wrong member), or a segment mutated while its
+//! `FaultReporter::absorb` blame the wrong member), or a segment mutated while its
 //! strips are still in flight. The last is a use-after-free and is silent, so
 //! this file reads the data back and compares media bytes rather than trusting
 //! the returned results.

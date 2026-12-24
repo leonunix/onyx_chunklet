@@ -13,6 +13,7 @@
 //! Background-mode drain workers are deferred (Phase 9+).
 
 use crate::error::{ChunkletError, ChunkletResult};
+use crate::pool::view::BitmapEdits;
 use crate::pool::Pool;
 use crate::superblock::pool_pd_flags;
 use crate::types::{LdId, PdId, RaidLevel};
@@ -114,17 +115,12 @@ impl Pool {
 
     fn persist_drained_flag(&self, pd_id: PdId) -> ChunkletResult<()> {
         let _commit = self.manifest_lock.lock();
-        let (mut new_pd_list, failed) = {
-            let s = self.state.read();
-            (s.pd_list.clone(), s.failed_pds())
-        };
-        for entry in &mut new_pd_list {
-            if entry.pd_id == pd_id {
-                entry.flags |= pool_pd_flags::DRAINED;
-            }
+        let mut view = self.current_view()?;
+        for entry in view.pd_list.iter_mut().filter(|e| e.pd_id == pd_id) {
+            entry.flags |= pool_pd_flags::DRAINED;
         }
-        self.commit_pd_list(&new_pd_list, &failed)?;
-        self.state.write().set_pd_list(new_pd_list);
+        self.commit_view(&view, &BitmapEdits::new(), None)?;
+        self.state.write().set_pd_list(view.pd_list);
         Ok(())
     }
 

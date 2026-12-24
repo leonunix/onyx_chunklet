@@ -8,7 +8,7 @@ use onyx_chunklet::pool::LdSpec;
 use onyx_chunklet::types::ChunkletState;
 use tempfile::TempDir;
 
-use common::{make_pool, open_full, open_subset};
+use common::{make_pool, open_full, open_subset, pattern};
 
 // ------ Mirror RAID-1 ------------------------------------------------------
 
@@ -217,6 +217,35 @@ fn raid6_degraded_read_two_data_failures_then_rebuild() {
     let mut readback2 = vec![0u8; payload.len()];
     ld_post.read_at(0, &mut readback2).unwrap();
     assert_eq!(readback2, payload);
+}
+
+/// Any two members can go, parity ones too. What is rebuilt must be good enough to
+/// lose two others after that.
+#[test]
+fn raid6_rebuilds_any_two_members() {
+    let pairs = (0..5).flat_map(|a| (a + 1..5).map(move |b| [a, b]));
+    std::thread::scope(|s| {
+        for lost in pairs {
+            s.spawn(move || {
+                let dir = TempDir::new().unwrap();
+                let (pool, _paths) = make_pool(&dir, 9);
+                let id = pool.create_ld(LdSpec::raid6(3, 1, 1, 0)).unwrap();
+                let payload = pattern(1, 36 << 10, 0);
+                pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+                let members = pool.find_ld(id).unwrap().members;
+                for i in lost {
+                    pool.mark_pd_failed(members[i].pd).unwrap();
+                }
+                let report = pool.rebuild_ld(id).unwrap_or_else(|e| panic!("{lost:?}: {e}"));
+                assert_eq!(report.rebuilt_members, 2);
+                let others = (0..5).filter(|i| !lost.contains(i)).take(2);
+                others.for_each(|i| pool.mark_pd_failed(members[i].pd).unwrap());
+                let mut got = vec![0u8; payload.len()];
+                pool.open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+                assert!(got == payload, "{lost:?}");
+            });
+        }
+    });
 }
 
 // ------ No-redundancy LDs --------------------------------------------------

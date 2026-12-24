@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::error::{ChunkletError, ChunkletResult};
@@ -122,6 +122,25 @@ impl RawDevice {
 
     pub fn size(&self) -> u64 {
         self.size_bytes
+    }
+
+    /// True if both handles are of the same device node or file.
+    pub(crate) fn is_same_device(&self, other: &RawDevice) -> bool {
+        match (self.file.metadata(), other.file.metadata()) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino(), a.rdev()) == (b.dev(), b.ino(), b.rdev()),
+            _ => false,
+        }
+    }
+
+    /// A second handle that shares this one's `flock`.
+    pub(crate) fn try_clone(&self) -> ChunkletResult<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            size_bytes: self.size_bytes,
+            path: self.path.clone(),
+            direct_io: self.direct_io,
+            sync_required: self.sync_required,
+        })
     }
 
     pub fn path(&self) -> &Path {

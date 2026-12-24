@@ -191,6 +191,14 @@ impl LdRaid5 {
         }
 
         let guards = self.stripe_locks.write_keys(&stripe_keys);
+        if self.faults.is_any_torn(&stripe_keys) {
+            // The serial path knows how to write those. It takes the locks itself.
+            drop(guards);
+            for (offset, buf) in ops {
+                self.write_at(*offset, buf)?;
+            }
+            return Ok(());
+        }
 
         // Phase 1: one batched read submit for every segment's RMW reads.
         let mut reads: Vec<StripRead> = Vec::new();
@@ -224,19 +232,16 @@ impl LdRaid5 {
 
         // Phase 3: one batched write submit for all data + parity strips, with
         // inline-degrade. Every segment here is HEALTHY (degraded sets bailed to
-        // the serial `write_at` above), so each is its own redundancy group with
-        // a budget of 1 runtime member failure.
+        // the serial `write_at` above), so each is its own redundancy group.
         let mut writes: Vec<StripWrite> = Vec::new();
         let mut group_of: Vec<u32> = Vec::new();
         for (gi, seg) in segs.iter().enumerate() {
             self.r5_collect_writes(seg, &mut writes);
             group_of.resize(writes.len(), gi as u32);
         }
-        let max_fail = vec![1u32; segs.len()];
         let results = submit_strip_writes_detailed(&writes);
-        let suspects = absorb_degraded(&writes, &results, &group_of, &max_fail)?;
-        self.report_suspects(suspects);
-        Ok(())
+        let result = self.absorb(&writes, &results, &group_of, |g| segs[g as usize].set_idx);
+        self.faults.note_parity(&stripe_keys, result)
     }
 
     /// Append `seg`'s RMW reads (into its owned scratch) to the shared batch.

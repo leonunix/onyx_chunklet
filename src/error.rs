@@ -65,3 +65,11 @@ pub enum ChunkletError {
         budget: usize,
     },
 }
+
+impl ChunkletError {
+    /// True if a device failed an IO, as opposed to a request that is wrong on
+    /// any device.
+    pub(crate) fn is_device_fault(&self) -> bool {
+        matches!(self, Self::Device { .. } | Self::Io(_))
+    }
+}

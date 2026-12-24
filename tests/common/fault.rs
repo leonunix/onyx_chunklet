@@ -43,9 +43,11 @@ use onyx_chunklet::error::{ChunkletError, ChunkletResult};
 use onyx_chunklet::io::{IoBackend, StripRead, StripWrite};
 use onyx_chunklet::types::PdId;
 
+type IsTarget = Box<dyn Fn(&StripWrite<'_>) -> bool + Send + Sync>;
+
 pub struct FaultInjectingBackend {
     inner: Arc<dyn IoBackend>,
-    targets: BTreeSet<PdId>,
+    is_target: IsTarget,
     succeed_remaining: AtomicUsize,
     failed_count: AtomicUsize,
 }
@@ -67,9 +69,19 @@ impl FaultInjectingBackend {
         targets: BTreeSet<PdId>,
         succeed_first: usize,
     ) -> Self {
+        let is_target = Box::new(move |op: &StripWrite<'_>| targets.contains(&op.pd.pd_id()));
+        Self::new_where(inner, is_target, succeed_first)
+    }
+
+    /// Fails the writes that `is_target` picks, for a disk that fails some only.
+    pub fn new_where(
+        inner: Arc<dyn IoBackend>,
+        is_target: IsTarget,
+        succeed_first: usize,
+    ) -> Self {
         Self {
             inner,
-            targets,
+            is_target,
             succeed_remaining: AtomicUsize::new(succeed_first),
             failed_count: AtomicUsize::new(0),
         }
@@ -107,7 +119,7 @@ impl IoBackend for FaultInjectingBackend {
     /// and one injected error — the real partial-failure shape). The historical
     /// first-error `submit_writes` is the trait default over this.
     fn submit_writes_detailed(&self, ops: &[StripWrite<'_>]) -> Vec<ChunkletResult<()>> {
-        let has_target = ops.iter().any(|o| self.targets.contains(&o.pd.pd_id()));
+        let has_target = ops.iter().any(|o| (self.is_target)(o));
         // Consume one budget unit per invocation that touches a target; once
         // exhausted, this invocation fails the target ops.
         let fail_target = has_target
@@ -132,7 +144,7 @@ impl IoBackend for FaultInjectingBackend {
         let mut inner_idx: Vec<usize> = Vec::with_capacity(ops.len());
         let mut results: Vec<Option<ChunkletResult<()>>> = (0..ops.len()).map(|_| None).collect();
         for (i, o) in ops.iter().enumerate() {
-            if fail_target && self.targets.contains(&o.pd.pd_id()) {
+            if fail_target && (self.is_target)(o) {
                 results[i] = Some(Err(ChunkletError::Io(std::io::Error::other(format!(
                     "fault inject: write to PD {} failed",
                     o.pd.pd_id()

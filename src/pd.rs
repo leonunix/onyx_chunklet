@@ -22,11 +22,17 @@
 //!
 //! Tail mirror: identical layout starting at `pd_size - 1 MiB`.
 
+#[cfg(test)]
+pub(crate) mod crash_point;
+mod health;
+
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+use self::health::OutOfDate;
 use crate::bitmap::Bitmap;
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::backend::make_backend;
@@ -62,6 +68,9 @@ pub struct PhysicalDisk {
     /// RAID5/6 parity survivor reads all funnel through `read_chunklet_user`).
     /// Default false; never consulted on the write path.
     read_faulting: std::sync::atomic::AtomicBool,
+    out_of_date: OutOfDate,
+    /// See [`PhysicalDisk::set_unreliable`].
+    unreliable: AtomicBool,
 }
 
 struct PdState {
@@ -70,6 +79,12 @@ struct PdState {
     pd_seq_in_pool: u32,
     total_chunklets: u32,
     manifest_gen: u64,
+    /// Highest generation a commit tried to write. Above `manifest_gen` after a
+    /// failed one, whose slot may be on the disk all the same.
+    highest_gen: u64,
+    /// A pool-wide commit did not land here, so `body` holds an older copy of the
+    /// pool's lists. See [`PhysicalDisk::commit_manifest`].
+    behind: bool,
     body: SuperblockBody,
     bitmap: Bitmap,
     /// Which superblock slot (0 = A, 1 = B) currently holds the live state.
@@ -98,7 +113,37 @@ impl PhysicalDisk {
     /// `CpgList` the new PD inherits. Pool::create passes empty lists;
     /// Pool::admit passes the current pool-wide LD + CPG list so the new
     /// PD's manifest stays consistent with its peers.
+    #[allow(clippy::too_many_arguments)]
     pub fn init(
+        raw: RawDevice,
+        pool_id: PoolId,
+        pd_id: PdId,
+        pd_seq_in_pool: u32,
+        pool_pd_count: u32,
+        pd_list: Vec<crate::superblock::PoolPdEntry>,
+        spare_pct: u8,
+        ld_list_bytes: Vec<u8>,
+        cpg_list_bytes: Vec<u8>,
+    ) -> ChunkletResult<Arc<Self>> {
+        Self::init_at(
+            1,
+            raw,
+            pool_id,
+            pd_id,
+            pd_seq_in_pool,
+            pool_pd_count,
+            pd_list,
+            spare_pct,
+            ld_list_bytes,
+            cpg_list_bytes,
+        )
+    }
+
+    /// [`Self::init`] for a pool that exists: `gen` is that of the change of the
+    /// pool's lists which this PD is the first to have.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn init_at(
+        gen: u64,
         raw: RawDevice,
         pool_id: PoolId,
         pd_id: PdId,
@@ -141,7 +186,9 @@ impl PhysicalDisk {
             pd_id,
             pd_seq_in_pool,
             total_chunklets,
-            manifest_gen: 1,
+            manifest_gen: gen,
+            highest_gen: gen,
+            behind: false,
             body,
             bitmap,
             active_sb_slot: 0,
@@ -156,6 +203,8 @@ impl PhysicalDisk {
             numa_node: parking_lot::RwLock::new(numa_node),
             backend: parking_lot::RwLock::new(default_backend()),
             read_faulting: std::sync::atomic::AtomicBool::new(false),
+            out_of_date: OutOfDate::default(),
+            unreliable: AtomicBool::new(false),
         });
         // Write initial state to slot A (head + tail).
         pd.write_initial()?;
@@ -199,6 +248,8 @@ impl PhysicalDisk {
             pd_seq_in_pool: slot.body.pd_seq_in_pool,
             total_chunklets: slot.body.total_chunklets,
             manifest_gen: slot.manifest_gen,
+            highest_gen: slot.manifest_gen,
+            behind: false,
             active_bitmap_slot: slot.body.bitmap_slot_id,
             body: slot.body,
             bitmap,
@@ -213,6 +264,8 @@ impl PhysicalDisk {
             numa_node: parking_lot::RwLock::new(numa_node),
             backend: parking_lot::RwLock::new(default_backend()),
             read_faulting: std::sync::atomic::AtomicBool::new(false),
+            out_of_date: OutOfDate::default(),
+            unreliable: AtomicBool::new(false),
         }))
     }
 
@@ -241,6 +294,15 @@ impl PhysicalDisk {
 
     pub fn numa_node(&self) -> Option<u16> {
         *self.numa_node.read()
+    }
+
+    pub(crate) fn is_on(&self, raw: &RawDevice) -> bool {
+        self.raw.is_same_device(raw)
+    }
+
+    /// A second handle on this PD's device. It shares the lock the pool holds.
+    pub(crate) fn clone_raw(&self) -> ChunkletResult<RawDevice> {
+        self.raw.try_clone()
     }
 
     /// Raw fd of the underlying device. Used by direct-fd IO submission
@@ -310,9 +372,13 @@ impl PhysicalDisk {
         self.state.read().bitmap.get(chunklet_index)
     }
 
-    /// Apply a manifest mutation atomically. The closure may mutate the body
-    /// (PD list, LD list bytes, etc.) and the bitmap; the new manifest is
-    /// committed to disk via the inactive slot pair.
+    /// Apply a mutation of this PD's own state (bitmap, `spare_pct`) atomically:
+    /// the new manifest goes to disk via the inactive slot pair.
+    ///
+    /// The lists every PD holds a copy of (PDs, LDs, CPGs) are changed on all PDs
+    /// together, by `pool::view`. A PD that missed such a change refuses commits
+    /// of its own: they would put its older lists under a newer generation, and
+    /// the next open takes the lists of the highest one.
     ///
     /// Caller is responsible for upholding cross-PD invariants (Pool's
     /// `manifest_lock` serializes commits across PDs).
@@ -321,11 +387,69 @@ impl PhysicalDisk {
         F: FnOnce(&mut SuperblockBody, &mut Bitmap) -> ChunkletResult<()>,
     {
         let mut s = self.state.write();
+        if s.behind {
+            return Err(ChunkletError::Device {
+                path: self.raw.path().to_path_buf(),
+                reason: "missed an update of the pool's lists".into(),
+            });
+        }
+        let new_gen = s.highest_gen + 1;
+        self.commit_at(&mut s, new_gen, mutate)?;
+        Ok(new_gen)
+    }
+
+    /// Commit a change of the pool's lists at `new_gen`, which the pool chose
+    /// above the [`Self::highest_gen`] of every PD. Returns the replaced bitmap.
+    /// If the disk fails, this PD counts as [`Self::is_behind`] until one lands.
+    pub(crate) fn commit_lists<F>(&self, new_gen: u64, mutate: F) -> ChunkletResult<Bitmap>
+    where
+        F: FnOnce(&mut SuperblockBody, &mut Bitmap) -> ChunkletResult<()>,
+    {
+        let mut s = self.state.write();
+        let res = self.commit_at(&mut s, new_gen, mutate);
+        match &res {
+            Ok(_) => s.behind = false,
+            Err(e) if e.is_device_fault() => s.behind = true,
+            // The change itself is bad, no PD will have it.
+            Err(_) => {}
+        }
+        res
+    }
+
+    /// Make this PD count as [`Self::is_behind`]: its disk was found with an older
+    /// copy of the pool's lists, and is left as it is.
+    pub(crate) fn set_behind(&self) {
+        self.state.write().behind = true;
+    }
+
+    pub(crate) fn is_behind(&self) -> bool {
+        self.state.read().behind
+    }
+
+    /// Highest generation that can be on this disk.
+    pub(crate) fn highest_gen(&self) -> u64 {
+        self.state.read().highest_gen
+    }
+
+    /// Run `f` on the current body without cloning it.
+    pub(crate) fn with_body<T>(&self, f: impl FnOnce(&SuperblockBody) -> T) -> T {
+        f(&self.state.read().body)
+    }
+
+    fn commit_at<F>(&self, s: &mut PdState, new_gen: u64, mutate: F) -> ChunkletResult<Bitmap>
+    where
+        F: FnOnce(&mut SuperblockBody, &mut Bitmap) -> ChunkletResult<()>,
+    {
+        if new_gen <= s.highest_gen {
+            return Err(ChunkletError::Invariant(format!(
+                "PD {}: manifest generation {} is not above {}",
+                self.pd_id, new_gen, s.highest_gen
+            )));
+        }
 
         // Pick inactive slot ids.
         let new_sb_slot = 1 - s.active_sb_slot;
         let new_bitmap_slot = 1 - s.active_bitmap_slot;
-        let new_gen = s.manifest_gen + 1;
 
         // Apply caller-supplied mutation to clones first. If any IO below
         // fails, the in-memory state remains aligned with the active on-disk
@@ -337,50 +461,62 @@ impl PhysicalDisk {
         // Update body to reflect the new bitmap slot + crc.
         new_body.bitmap_slot_id = new_bitmap_slot;
         new_body.bitmap_crc32c = new_bitmap.crc32c();
-
-        // Step 1: write the new bitmap to head + tail (inactive slot).
-        let bitmap_bytes = new_bitmap.encode();
-        let bitmap_offset = bitmap_slot_offset(new_bitmap_slot);
-        let layout = slot_offsets(self.raw.size());
-        self.raw
-            .write_at(&bitmap_bytes, layout.head_base + bitmap_offset)?;
-        self.raw
-            .write_at(&bitmap_bytes, layout.tail_base + bitmap_offset)?;
-        self.raw.sync()?;
-
-        // Step 2: encode + write the new superblock to head + tail.
         let slot = SuperblockSlot {
             pool_id: s.pool_id,
             pd_id: s.pd_id,
             manifest_gen: new_gen,
-            body: new_body.clone(),
+            body: new_body,
         };
+        // Fails if the lists do not fit, so before anything is written.
         let sb_bytes = slot.encode()?;
-        let sb_offset = superblock_slot_offset(new_sb_slot);
-        self.raw.write_at(&sb_bytes, layout.head_base + sb_offset)?;
-        self.raw.write_at(&sb_bytes, layout.tail_base + sb_offset)?;
-        self.raw.sync()?;
+        s.highest_gen = new_gen;
+        let slots = (new_bitmap_slot, new_sb_slot);
+        self.write_slots(slots, &new_bitmap.encode(), &sb_bytes)
+            .inspect_err(|_| self.set_unreliable())?;
 
-        // Step 3: bump in-memory pointers. Only after both fsyncs succeed.
+        // Bump in-memory pointers. Only after both fsyncs succeed.
         // Keep the top-level `pd_seq_in_pool` mirror in lock-step with the
         // committed body: `retire_failed_pd` re-denses seqs by mutating
         // `body.pd_seq_in_pool` in the closure, and `info()` reads this mirror,
         // so it must track the body or a re-densed PD would report a stale seq
         // until the next `open` (nothing mutated it before, so this is a no-op
         // for every existing caller).
-        s.pd_seq_in_pool = new_body.pd_seq_in_pool;
-        s.body = new_body;
-        s.bitmap = new_bitmap;
+        s.pd_seq_in_pool = slot.body.pd_seq_in_pool;
+        s.body = slot.body;
+        self.out_of_date.drop_freed(&new_bitmap);
         s.manifest_gen = new_gen;
         s.active_sb_slot = new_sb_slot;
         s.active_bitmap_slot = new_bitmap_slot;
-        Ok(new_gen)
+        Ok(std::mem::replace(&mut s.bitmap, new_bitmap))
+    }
+
+    fn write_slots(
+        &self,
+        (bitmap_slot, sb_slot): (u8, u8),
+        bitmap: &[u8],
+        superblock: &[u8],
+    ) -> ChunkletResult<()> {
+        #[cfg(test)]
+        crash_point::pass(self.raw.path())?;
+
+        // Step 1: write the new bitmap to head + tail (inactive slot).
+        let layout = slot_offsets(self.raw.size());
+        let offset = bitmap_slot_offset(bitmap_slot);
+        self.raw.write_at(bitmap, layout.head_base + offset)?;
+        self.raw.write_at(bitmap, layout.tail_base + offset)?;
+        self.raw.sync()?;
+
+        // Step 2: write the new superblock to head + tail.
+        let offset = superblock_slot_offset(sb_slot);
+        self.raw.write_at(superblock, layout.head_base + offset)?;
+        self.raw.write_at(superblock, layout.tail_base + offset)?;
+        self.raw.sync()
     }
 
     /// Initial write of the freshly-built manifest. Writes both slot A copies
     /// (head + tail), then for safety copies them into slot B as well so all
-    /// 4 slots are valid at gen 1 — recovery on a half-initialized PD just
-    /// reads gen 1 from any slot.
+    /// 4 slots are valid at the first gen — recovery on a half-initialized PD just
+    /// reads it from any slot.
     fn write_initial(&self) -> ChunkletResult<()> {
         let s = self.state.read();
         let layout = slot_offsets(self.raw.size());
@@ -445,6 +581,7 @@ impl PhysicalDisk {
                 reason: "injected read fault (set_read_faulting)".into(),
             });
         }
+        self.check_readable(chunklet_index)?;
         let abs = self.chunklet_user_abs_offset(chunklet_index, offset, buf.len() as u64)?;
         self.raw.read_at(buf, abs)
     }

@@ -143,11 +143,13 @@ pub struct PoolPdEntry {
     pub flags: u32,
 }
 
-/// `PoolPdEntry::flags` bit positions. Phase 7 will add drain / fail handling;
-/// Phase 0 always writes 0.
+/// `PoolPdEntry::flags` bit positions.
 pub mod pool_pd_flags {
     pub const DRAINED: u32 = 1 << 0;
     pub const FAILED: u32 = 1 << 1;
+    /// Set next to `FAILED` once the pool was written without this PD: what it
+    /// holds is out of date, and the failed mark cannot simply be cleared.
+    pub const MISSED_WRITES: u32 = 1 << 2;
 }
 
 impl SuperblockSlot {

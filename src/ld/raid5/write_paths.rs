@@ -27,10 +27,6 @@ impl LdRaid5 {
             });
         }
 
-        // Runtime member-failure budget: R5 tolerates 1 total, `f_total` already
-        // lost at open, so `1 - f_total` more may fail this write and reconstruct.
-        let budget = 1u32 - f_total as u32;
-
         let strip = self.strip_bytes;
         let k = self.data_per_set;
 
@@ -55,9 +51,8 @@ impl LdRaid5 {
         // `start.in_chunklet_off` (which embeds `start.in_strip_off`) directly
         // — that only matches pos[0] and corrupts pos[1+] / parity.
         let strip_base = start.in_chunklet_off - start.in_strip_off;
-        let _stripe = self
-            .stripe_locks
-            .write_key(self.stripe_key(start.set_idx, strip_base));
+        let stripe_key = self.stripe_key(start.set_idx, strip_base);
+        let _stripe = self.stripe_locks.write_key(stripe_key);
 
         // Full-stripe = every data position covered, each spans the entire strip.
         let is_full_stripe = positions.len() == k
@@ -65,14 +60,14 @@ impl LdRaid5 {
                 .iter()
                 .all(|(_pos, off, range)| *off == 0 && (range.end - range.start) as u64 == strip);
         if is_full_stripe {
-            return self.write_full_stripe(start.set_idx, strip_base, &positions, buf, budget);
+            return self.write_full_stripe(start.set_idx, strip_base, &positions, buf);
         }
 
         if f_data == 0 && p_failed && !self.set_being_rebuilt(start.set_idx) {
             // Only parity is gone: skip parity entirely, write data direct.
             // A rebuilding parity target needs parity computed to write-forward,
             // so a rebuilding set falls through to RW instead of this fast path.
-            return self.write_data_only(start.set_idx, strip_base, &positions, buf, budget);
+            return self.write_data_only(start.set_idx, strip_base, &positions, buf);
         }
 
         // A rebuilding/rebalancing set MUST take a write-forwarding path: RMW
@@ -80,7 +75,12 @@ impl LdRaid5 {
         // below-cursor foreground write would leave the shadow stale and Phase C
         // would swap onto stale data. RW materializes full new strips + parity
         // and write_forwards, so force it (mirrors the write_data_only guard above).
-        if f_data == 0 && !p_failed && !self.set_being_rebuilt(start.set_idx) {
+        // It also does not need the old parity, which can be wrong.
+        if f_data == 0
+            && !p_failed
+            && !self.set_being_rebuilt(start.set_idx)
+            && !self.faults.is_any_torn(&[stripe_key])
+        {
             // Healthy set — RMW vs RW based on M-vs-K threshold.
             // RW only beats RMW when modifications are full-strip; sub-strip
             // modifications add gap-fill reads to RW that wipe out the win.
@@ -89,15 +89,15 @@ impl LdRaid5 {
                 .iter()
                 .all(|(_p, off, range)| *off == 0 && (range.end - range.start) as u64 == strip);
             if all_full_strip && (k - m) < (m + 1) {
-                self.write_partial_stripe_rw(start.set_idx, strip_base, &positions, buf, budget)
+                self.write_partial_stripe_rw(start.set_idx, strip_base, &positions, buf)
             } else {
-                self.write_partial_stripe_rmw(start.set_idx, strip_base, &positions, buf, budget)
+                self.write_partial_stripe_rmw(start.set_idx, strip_base, &positions, buf)
             }
         } else {
             // F=1 data-failed (parity healthy). RMW would need to read the
             // failed PD's old data for delta computation when that position
             // is in the modified set; RW handles it uniformly via reconstruct.
-            self.write_partial_stripe_rw(start.set_idx, strip_base, &positions, buf, budget)
+            self.write_partial_stripe_rw(start.set_idx, strip_base, &positions, buf)
         }
     }
 
@@ -114,7 +114,6 @@ impl LdRaid5 {
         strip_base: u64,
         positions: &[(usize, u64, std::ops::Range<usize>)],
         buf: &[u8],
-        budget: u32,
     ) -> ChunkletResult<()> {
         let strip = self.strip_bytes as usize;
         let mut parity = vec![0u8; strip];
@@ -143,7 +142,7 @@ impl LdRaid5 {
                 data: &parity,
             });
         }
-        self.submit_set_absorb(ops, budget)?;
+        self.submit_set_absorb(ops, set_idx)?;
         let strip = self.strip_bytes as usize;
         self.write_forward(set_idx, strip_base, |pos| {
             if pos < self.data_per_set {
@@ -163,7 +162,6 @@ impl LdRaid5 {
         strip_base: u64,
         positions: &[(usize, u64, std::ops::Range<usize>)],
         buf: &[u8],
-        budget: u32,
     ) -> ChunkletResult<()> {
         let mut ops: Vec<StripWrite> = Vec::with_capacity(positions.len());
         for (pos, off, range) in positions {
@@ -180,7 +178,7 @@ impl LdRaid5 {
                 data: &buf[range.clone()],
             });
         }
-        self.submit_set_absorb(ops, budget)
+        self.submit_set_absorb(ops, set_idx)
     }
 
     /// Read-modify-write: for M modified positions, read old slices, XOR
@@ -196,7 +194,6 @@ impl LdRaid5 {
         strip_base: u64,
         positions: &[(usize, u64, std::ops::Range<usize>)],
         buf: &[u8],
-        budget: u32,
     ) -> ChunkletResult<()> {
         let strip = self.strip_bytes as usize;
         let mut delta_full_strip = vec![0u8; strip];
@@ -213,10 +210,10 @@ impl LdRaid5 {
                     // old data/parity — so abandon RMW and recompute cleanly. RW
                     // runs under the SAME held stripe lock (no re-lock). The
                     // follow-on write to this still-is_some member is absorbed by
-                    // submit_set_absorb within `budget`. Report a read suspect.
+                    // `submit_set_absorb`. Report a read suspect.
                     self.report_read_suspect(self.member_idx_data(set_idx, *pos));
                     return self
-                        .write_partial_stripe_rw(set_idx, strip_base, positions, buf, budget);
+                        .write_partial_stripe_rw(set_idx, strip_base, positions, buf);
                 }
                 Err(e) => return Err(e),
             }
@@ -232,7 +229,7 @@ impl LdRaid5 {
                 // Old parity faulted — RW recomputes parity from scratch and
                 // never reads old parity, so abandon RMW.
                 self.report_read_suspect(self.member_idx_parity(set_idx));
-                return self.write_partial_stripe_rw(set_idx, strip_base, positions, buf, budget);
+                return self.write_partial_stripe_rw(set_idx, strip_base, positions, buf);
             }
             Err(e) => return Err(e),
         }
@@ -261,7 +258,7 @@ impl LdRaid5 {
             in_chunklet_off: strip_base,
             data: &parity,
         });
-        self.submit_set_absorb(ops, budget)
+        self.submit_set_absorb(ops, set_idx)
     }
 
     /// Reconstruct-write: build full new strips for all K data positions
@@ -282,7 +279,6 @@ impl LdRaid5 {
         strip_base: u64,
         positions: &[(usize, u64, std::ops::Range<usize>)],
         buf: &[u8],
-        budget: u32,
     ) -> ChunkletResult<()> {
         let strip = self.strip_bytes as usize;
         let k = self.data_per_set;
@@ -292,6 +288,9 @@ impl LdRaid5 {
             .map(|(p, off, r)| (*p, (*off, r.clone())))
             .collect();
 
+        // Whether nothing can be reconstructed, for lack of members or good parity.
+        let at_limit = !self.failed_data_positions(set_idx).is_empty()
+            || self.faults.is_any_torn(&[self.stripe_key(set_idx, strip_base)]);
         let mut new_strips: Vec<Vec<u8>> = (0..k).map(|_| vec![0u8; strip]).collect();
         for pos in 0..k {
             let pd_failed = self.data_position_failed(set_idx, pos);
@@ -318,7 +317,7 @@ impl LdRaid5 {
                                     // Reconstruct from parity + survivors (md "compute, don't read a
                                     // faulty device") within R5's budget of 1; a pre-existing is_none
                                     // loss makes this a 2nd loss → over budget → surface the error.
-                                    if !self.failed_data_positions(set_idx).is_empty() {
+                                    if at_limit {
                                         return Err(e);
                                     }
                                     self.reconstruct_data(
@@ -342,7 +341,7 @@ impl LdRaid5 {
                         match self.read_data_strip(set_idx, pos, strip_base, &mut new_strips[pos]) {
                             Ok(()) => {}
                             Err(e) if is_runtime_read_fault(&e) => {
-                                if !self.failed_data_positions(set_idx).is_empty() {
+                                if at_limit {
                                     return Err(e);
                                 }
                                 self.reconstruct_data(
@@ -389,7 +388,7 @@ impl LdRaid5 {
                 data: &parity,
             });
         }
-        self.submit_set_absorb(ops, budget)?;
+        self.submit_set_absorb(ops, set_idx)?;
         self.write_forward(set_idx, strip_base, |pos| {
             if pos < self.data_per_set {
                 new_strips[pos].clone()

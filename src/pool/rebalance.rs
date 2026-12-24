@@ -22,22 +22,23 @@
 //! Same lock order as rebuild (`manifest_lock` → `io_lock` → ascending `PdId`
 //! commits). Shadows are marked `Migrating`; a crash mid-move leaves them
 //! reclaimed by `reclaim_orphan_migrating` at open with the descriptor still
-//! naming the source → data intact. One move = one `commit_rebuild` = one epoch
+//! naming the source → data intact. One move = one change of the lists = one epoch
 //! bump (onyx's `with_stale_retry` absorbs it); moves run one at a time so a
 //! single in-flight foreground IO can never approach the stale-refresh cap.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::backend::{submit_strip_writes, StripWrite};
 use crate::io::{with_io_class, IoClass};
-use crate::ld::descriptor::LdList;
+use crate::ld::descriptor::{LdDescriptor, LdList};
 use crate::ld::{LdMirror, LdRaid5, LdRaid6, ReconstructEngine};
 use crate::pd::PhysicalDisk;
-use crate::pool::{PdHealth, Pool, RebuildProgress, SetRebuild, ShadowTarget};
-use crate::types::{ChunkletState, LdId, LdMember, LdRole, PdId, RaidLevel};
+use crate::pool::view::BitmapEdits;
+use crate::pool::{LdRuntime, PdHealth, Pool, RebuildProgress, SetRebuild, ShadowTarget};
+use crate::types::{ChunkletState, LdId, LdMember, PdId, RaidLevel};
 
 /// Backfill window per stripe-lock acquisition — matches rebuild's
 /// `REBUILD_BATCH_BYTES`: small on purpose so a batch holds the shared stripe
@@ -151,6 +152,9 @@ impl Pool {
             }
             let (_, bitmap, _) = pd.snapshot();
             used.insert(*pd_id, bitmap.count(ChunkletState::Used));
+            if pd.is_unreliable() {
+                continue;
+            }
             for idx in 0..bitmap.len() {
                 if matches!(bitmap.get(idx), Ok(ChunkletState::Free)) {
                     first_free.insert(*pd_id, idx);
@@ -189,7 +193,9 @@ impl Pool {
                 if src == dst || used[src] < used[dst] + 2 {
                     continue;
                 }
-                if let Some((ld_id, flat_index)) = find_movable_member(&s.ld_list, *src, *dst) {
+                let is_good = |m: &LdMember| s.pds[src].has_good_data(m.chunklet_index);
+                let member = find_movable_member(&s.ld_list, *src, *dst, is_good);
+                if let Some((ld_id, flat_index)) = member {
                     return PlanOutcome::Move(Move {
                         ld_id,
                         flat_index,
@@ -248,6 +254,12 @@ impl Pool {
         let src_pd = pds_snapshot.get(&mv.from_pd).cloned().ok_or_else(|| {
             ChunkletError::Invariant(format!("rebalance src PD {} not healthy", mv.from_pd))
         })?;
+        if !src_pd.has_good_data(old_member.chunklet_index) {
+            return Err(ChunkletError::Invariant(format!(
+                "rebalance: chunklet {}#{} has no good data",
+                mv.from_pd, old_member.chunklet_index
+            )));
+        }
         let dst_pd = pds_snapshot.get(&mv.to_pd).cloned().ok_or_else(|| {
             ChunkletError::Invariant(format!("rebalance dst PD {} not healthy", mv.to_pd))
         })?;
@@ -301,14 +313,8 @@ impl Pool {
 
         // Write the shadow header + mark it Migrating (invisible to the
         // allocator; reclaimed at open if we crash before Phase C).
-        self.write_header(&dst_pd, mv.to_idx, new_desc.id, role, new_gen)?;
-        {
-            let to_idx = mv.to_idx;
-            dst_pd.commit_manifest(move |_body, bitmap| {
-                bitmap.set(to_idx, ChunkletState::Migrating)?;
-                Ok(())
-            })?;
-        }
+        let claim = BTreeMap::from([(mv.to_pd, vec![(mv.to_idx, role, new_gen)])]);
+        self.claim_shadows(new_desc.id, &claim, &pds_snapshot)?;
 
         let n_sets = (desc.row_size as usize) * (desc.num_rows as usize);
         let mut targets_by_set: Vec<Option<SetRebuild>> = (0..n_sets).map(|_| None).collect();
@@ -330,158 +336,189 @@ impl Pool {
         drop(io_a);
         drop(commit_a);
 
-        // ---------------------------- Phase B ----------------------------
-        // Copy the healthy source member into the shadow, batch by batch under
-        // the SHARED stripe lock, advancing the per-set cursor. Foreground
-        // writes below the cursor write-forward to the shadow (unchanged path).
-        {
-            let _io = runtime.io_lock.read();
-            let engine: Box<dyn ReconstructEngine> = match desc.raid_level {
-                RaidLevel::Mirror => Box::new(LdMirror::open_with_health(
-                    desc.clone(),
-                    &pds_snapshot,
-                    &pd_health,
-                )?),
-                RaidLevel::Raid5 => Box::new(LdRaid5::open_with_health(
-                    desc.clone(),
-                    &pds_snapshot,
-                    &pd_health,
-                )?),
-                RaidLevel::Raid6 => Box::new(LdRaid6::open_with_health(
-                    desc.clone(),
-                    &pds_snapshot,
-                    &pd_health,
-                )?),
-                other => {
-                    *runtime.rebuild.write() = None;
-                    return Err(ChunkletError::Unsupported(format!(
-                        "rebalance not supported for {:?} (no redundancy / write-forward)",
-                        other
-                    )));
-                }
-            };
-            let strip_bytes = engine.strip_bytes();
-            let stripes = engine.stripes_per_chunklet();
-            let batch_stripes = std::cmp::max(1, REBALANCE_BATCH_BYTES / strip_bytes);
-            let mut buf = vec![0u8; (batch_stripes * strip_bytes) as usize];
-            let sr = progress.targets_by_set[set_idx]
-                .as_ref()
-                .expect("set_idx target installed above");
-            let shadow = &sr.shadows[0];
-            // The shadow is self-describing: its copy_source names the healthy
-            // source member to copy from (set in Phase A).
-            let (copy_src_pd, copy_src_idx) = shadow
-                .copy_source
-                .as_ref()
-                .expect("rebalance shadow must carry a copy_source");
-
-            let mut s = 0u64;
-            while s < stripes {
-                if progress.aborted.load(Ordering::Relaxed) {
-                    break;
-                }
-                let n = std::cmp::min(batch_stripes, stripes - s);
-                let range_len = (n * strip_bytes) as usize;
-                let base_off = s * strip_bytes;
-                // SAME stripe-lock keys foreground writes take (rebuild uses the
-                // identical `(set_idx<<32)|stripe` scheme), so the cursor / below-
-                // cursor write-forward interlock is exactly as for a rebuild.
-                let keys: Vec<u64> = (s..s + n).map(|st| ((set_idx as u64) << 32) | st).collect();
-                let _guards = runtime.stripe_locks.write_keys(&keys);
-                // Pure byte copy of the healthy source member's user region — no
-                // parity math, no reconstruct, no full-set read.
-                if let Err(e) =
-                    copy_src_pd.read_chunklet_user(*copy_src_idx, base_off, &mut buf[..range_len])
-                {
-                    tracing::error!(
-                        "rebalance: source read failed (ld {} set {}): {} — aborting",
-                        mv.ld_id,
-                        set_idx,
-                        e
-                    );
-                    progress.aborted.store(true, Ordering::Relaxed);
-                    break;
-                }
-                let write = StripWrite {
-                    pd: shadow.pd.clone(),
-                    chunklet_index: shadow.chunklet_index,
-                    in_chunklet_off: base_off,
-                    data: &buf[..range_len],
-                };
-                if let Err(e) =
-                    with_io_class(IoClass::Maintenance, || submit_strip_writes(vec![write]))
-                {
-                    tracing::error!(
-                        "rebalance: shadow write failed (ld {} set {}): {} — aborting",
-                        mv.ld_id,
-                        set_idx,
-                        e
-                    );
-                    progress.aborted.store(true, Ordering::Relaxed);
-                    break;
-                }
-                sr.cursor.store(s + n, Ordering::Release);
-                s += n;
-            }
-            if !progress.aborted.load(Ordering::Relaxed) {
-                shadow.pd.sync()?;
-            }
-        }
+        let copied = self.copy_member(
+            &runtime,
+            &desc,
+            &progress,
+            set_idx,
+            &pds_snapshot,
+            &pd_health,
+        );
 
         // ---------------------------- Phase C ----------------------------
         let _commit_c = self.manifest_lock.lock();
         let _io_c = runtime.io_lock.write();
         // Abort if the backfill failed OR the destination started draining during
         // Phase B — a concurrent drain must not end with a live member on a
-        // draining PD. Reclaim the Migrating shadow and clear the cell.
-        let dst_draining = self.state.read().draining.contains(&mv.to_pd);
-        if progress.aborted.load(Ordering::Relaxed) || dst_draining {
-            let to_idx = mv.to_idx;
-            let _ = dst_pd.commit_manifest(move |_body, bitmap| {
-                bitmap.set(to_idx, ChunkletState::Free)?;
-                Ok(())
-            });
-            *runtime.rebuild.write() = None;
-            let reason = if dst_draining {
-                "destination PD started draining"
-            } else {
-                "copy/backfill IO failure"
-            };
-            return Err(ChunkletError::Invariant(format!(
-                "rebalance of LD {} aborted: {}",
-                mv.ld_id, reason
-            )));
-        }
-        let mut new_alloc_by_pd: BTreeMap<PdId, Vec<(u32, LdRole, u8)>> = BTreeMap::new();
-        new_alloc_by_pd.insert(mv.to_pd, vec![(mv.to_idx, role, new_gen)]);
-        let mut freed_by_pd: BTreeMap<PdId, Vec<u32>> = BTreeMap::new();
-        freed_by_pd.insert(mv.from_pd, vec![old_member.chunklet_index]);
-        // Clear the cell whether or not the commit succeeds: a mid-loop cross-PD
-        // commit failure otherwise returns via `?` BEFORE the clear, leaking the
-        // cell and tripping the per-LD "migration in flight" gate forever. A torn
-        // cross-PD commit is reconciled at next open (forward_reconcile_bitmaps +
-        // reclaim_orphan_migrating reclaims the Migrating shadow).
-        let committed =
-            self.commit_rebuild(&new_desc, &new_alloc_by_pd, &freed_by_pd, &pds_snapshot);
+        // draining PD.
+        let result = if progress.aborted.load(Ordering::Relaxed) {
+            Err(ChunkletError::Invariant(format!(
+                "rebalance of LD {} aborted: copy/backfill IO failure",
+                mv.ld_id
+            )))
+        } else if self.state.read().draining.contains(&mv.to_pd) {
+            Err(ChunkletError::Invariant(format!(
+                "rebalance of LD {} aborted: destination PD started draining",
+                mv.ld_id
+            )))
+        } else if !src_pd.has_good_data(old_member.chunklet_index) {
+            // A scrub can have found that what was copied is wrong.
+            Err(ChunkletError::Invariant(format!(
+                "rebalance of LD {} aborted: the source is not good any more",
+                mv.ld_id
+            )))
+        } else {
+            let edits = BitmapEdits::from([
+                (mv.to_pd, vec![(mv.to_idx, ChunkletState::Used)]),
+                (
+                    mv.from_pd,
+                    vec![(old_member.chunklet_index, ChunkletState::Free)],
+                ),
+            ]);
+            copied.and_then(|()| self.commit_moved_members(&new_desc, &edits))
+        };
+        // Clear the cell whatever the outcome, or the per-LD "migration in flight"
+        // gate stays shut for good.
         *runtime.rebuild.write() = None;
-        committed?;
+        if let Err(e) = result {
+            // Best effort, the next open sweeps up what is left.
+            let _ = dst_pd
+                .commit_manifest(|_body, bitmap| bitmap.set(mv.to_idx, ChunkletState::Free));
+            return Err(e);
+        }
         runtime.bump();
         Ok(())
     }
+
+    /// Phase B of a move: copy the source member of `set_idx` to its shadow.
+    /// After an IO error the plan is marked aborted.
+    fn copy_member(
+        &self,
+        runtime: &LdRuntime,
+        desc: &LdDescriptor,
+        progress: &RebuildProgress,
+        set_idx: usize,
+        pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
+        pd_health: &BTreeMap<PdId, PdHealth>,
+    ) -> ChunkletResult<()> {
+        // Copy the healthy source member into the shadow, batch by batch under
+        // the SHARED stripe lock, advancing the per-set cursor. Foreground
+        // writes below the cursor write-forward to the shadow (unchanged path).
+        let _io = runtime.io_lock.read();
+        let engine: Box<dyn ReconstructEngine> = match desc.raid_level {
+            RaidLevel::Mirror => Box::new(LdMirror::open_with_health(
+                desc.clone(),
+                pds_snapshot,
+                pd_health,
+            )?),
+            RaidLevel::Raid5 => Box::new(LdRaid5::open_with_health(
+                desc.clone(),
+                pds_snapshot,
+                pd_health,
+            )?),
+            RaidLevel::Raid6 => Box::new(LdRaid6::open_with_health(
+                desc.clone(),
+                pds_snapshot,
+                pd_health,
+            )?),
+            other => {
+                return Err(ChunkletError::Unsupported(format!(
+                    "rebalance not supported for {:?} (no redundancy / write-forward)",
+                    other
+                )));
+            }
+        };
+        let strip_bytes = engine.strip_bytes();
+        let stripes = engine.stripes_per_chunklet();
+        let batch_stripes = std::cmp::max(1, REBALANCE_BATCH_BYTES / strip_bytes);
+        let mut buf = vec![0u8; (batch_stripes * strip_bytes) as usize];
+        let sr = progress.targets_by_set[set_idx]
+            .as_ref()
+            .expect("the move's set has a target");
+        let shadow = &sr.shadows[0];
+        // The shadow is self-describing: its copy_source names the healthy
+        // source member to copy from (set in Phase A).
+        let (copy_src_pd, copy_src_idx) = shadow
+            .copy_source
+            .as_ref()
+            .expect("rebalance shadow must carry a copy_source");
+        let both = BTreeSet::from([copy_src_pd.pd_id(), shadow.pd.pd_id()]);
+
+        let mut s = 0u64;
+        while s < stripes {
+            if progress.aborted.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let n = std::cmp::min(batch_stripes, stripes - s);
+            let range_len = (n * strip_bytes) as usize;
+            let base_off = s * strip_bytes;
+            // SAME stripe-lock keys foreground writes take (rebuild uses the
+            // identical `(set_idx<<32)|stripe` scheme), so the cursor / below-
+            // cursor write-forward interlock is exactly as for a rebuild.
+            let keys: Vec<u64> = (s..s + n).map(|st| ((set_idx as u64) << 32) | st).collect();
+            let _guards = runtime.stripe_locks.write_keys(&keys);
+            if let Some(pd_id) = self.out_of_date_pd(&both) {
+                return Err(ChunkletError::Invariant(format!(
+                    "rebalance of LD {} aborted: PD {} failed meanwhile",
+                    desc.id, pd_id
+                )));
+            }
+            // Pure byte copy of the healthy source member's user region — no
+            // parity math, no reconstruct, no full-set read.
+            if let Err(e) =
+                copy_src_pd.read_chunklet_user(*copy_src_idx, base_off, &mut buf[..range_len])
+            {
+                tracing::error!(
+                    "rebalance: source read failed (ld {} set {}): {} — aborting",
+                    desc.id,
+                    set_idx,
+                    e
+                );
+                progress.aborted.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            let write = StripWrite {
+                pd: shadow.pd.clone(),
+                chunklet_index: shadow.chunklet_index,
+                in_chunklet_off: base_off,
+                data: &buf[..range_len],
+            };
+            if let Err(e) = with_io_class(IoClass::Maintenance, || submit_strip_writes(vec![write]))
+            {
+                tracing::error!(
+                    "rebalance: shadow write failed (ld {} set {}): {} — aborting",
+                    desc.id,
+                    set_idx,
+                    e
+                );
+                shadow.pd.set_unreliable();
+                progress.aborted.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            sr.cursor.store(s + n, Ordering::Release);
+            s += n;
+        }
+        shadow.pd.sync()
+    }
 }
 
-/// Find a member on `src` in a redundant, striped LD whose set has no member on
+/// Find a member on `src` that `is_good`, in a redundant, striped LD whose set has no member on
 /// `dst` (set-PD uniqueness must survive the move). Plain / Raid0 are skipped:
 /// they have no `write_forward`, so an online copy could drift from concurrent
 /// foreground writes.
-fn find_movable_member(ld_list: &LdList, src: PdId, dst: PdId) -> Option<(LdId, usize)> {
+fn find_movable_member(
+    ld_list: &LdList,
+    src: PdId,
+    dst: PdId,
+    is_good: impl Fn(&LdMember) -> bool,
+) -> Option<(LdId, usize)> {
     for ld in &ld_list.lds {
         if matches!(ld.raid_level, RaidLevel::Plain | RaidLevel::Raid0) {
             continue;
         }
         let set_size = ld.set_size as usize;
         for (flat_index, m) in ld.members.iter().enumerate() {
-            if m.pd != src {
+            if m.pd != src || !is_good(m) {
                 continue;
             }
             let base = (flat_index / set_size) * set_size;

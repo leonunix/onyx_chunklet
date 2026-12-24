@@ -1,9 +1,10 @@
 //! Disk lifecycle, spare management, and recovery orchestration.
 
 use crate::error::{ChunkletError, ChunkletResult};
+use crate::pool::view::{BitmapEdits, RECORDED};
 use crate::pool::{PdHealth, Pool};
 use crate::superblock::pool_pd_flags;
-use crate::types::{ChunkletState, LdId, PdId, RaidLevel};
+use crate::types::{ChunkletState, LdId, LdMember, PdId, RaidLevel};
 
 #[derive(Clone, Debug)]
 pub struct PdSpareRebalance {
@@ -40,12 +41,45 @@ pub struct AutoRecoverReport {
 }
 
 impl Pool {
+    /// Take a PD out of use: LD handles reopen without it. The pool's PDs record
+    /// it before that; whether the PD itself can is not important, its disk may be
+    /// gone.
     pub fn mark_pd_failed(&self, pd_id: PdId) -> ChunkletResult<()> {
         self.set_pd_failed_flag(pd_id, true)
     }
 
+    /// [`Pool::mark_pd_failed`] for a PD that failed some IO and may still have
+    /// its data. Leaves it in use, and returns `false`, while it holds the last
+    /// good copy of any.
+    pub fn isolate_pd(&self, pd_id: PdId) -> ChunkletResult<bool> {
+        let _commit = self.manifest_lock.lock();
+        let in_use = self.pd(pd_id).filter(|pd| !pd.is_out_of_date());
+        let Some(pd) = in_use else {
+            return self.set_failed_flag_locked(pd_id, true).map(|()| true);
+        };
+        if !self.faults.give_up(pd_id) {
+            return Ok(false);
+        }
+        let marked = self.set_failed_flag_locked(pd_id, true);
+        if marked.is_err() {
+            self.faults.take_back(&pd);
+        }
+        marked.map(|()| true)
+    }
+
+    /// Undo [`Pool::mark_pd_failed`]. Only for a PD that has all data its LDs
+    /// expect on it: once anything was written without it, rebuild its LDs and
+    /// [`Pool::reintegrate_wipe`] it instead.
     pub fn clear_pd_failed(&self, pd_id: PdId) -> ChunkletResult<()> {
         self.set_pd_failed_flag(pd_id, false)
+    }
+
+    /// Whether a rebuild of the LD that `member` belongs to would replace it.
+    pub fn is_lost(&self, member: &LdMember) -> bool {
+        let s = self.state.read();
+        let healthy = s.pd_health.get(&member.pd) == Some(&PdHealth::Healthy);
+        let pd = s.pds.get(&member.pd).filter(|_| healthy);
+        !pd.is_some_and(|pd| pd.has_good_data(member.chunklet_index))
     }
 
     pub fn rebalance_spares(&self, spare_pct: u8) -> ChunkletResult<SpareRebalanceReport> {
@@ -57,7 +91,12 @@ impl Pool {
         }
 
         let _commit = self.manifest_lock.lock();
-        let pds = self.state.read().pds.clone();
+        let pds = {
+            let s = self.state.read();
+            let mut pds = s.pds.clone();
+            pds.retain(|pd_id, _| s.pd_health.get(pd_id) != Some(&PdHealth::Failed));
+            pds
+        };
         let mut report = SpareRebalanceReport {
             spare_pct,
             pds: Vec::new(),
@@ -80,7 +119,7 @@ impl Pool {
                         pd_id, need, free_before
                     )));
                 }
-                pd.commit_manifest(|body, bitmap| {
+                self.commit_on_pd(pd, |body, bitmap| {
                     body.spare_pct = spare_pct;
                     let mut converted = 0u32;
                     for idx in 0..bitmap.len() {
@@ -99,7 +138,7 @@ impl Pool {
                 after_free = free_before - need;
             } else if spare_before > wanted {
                 let release = spare_before - wanted;
-                pd.commit_manifest(|body, bitmap| {
+                self.commit_on_pd(pd, |body, bitmap| {
                     body.spare_pct = spare_pct;
                     let mut converted = 0u32;
                     for idx in (0..bitmap.len()).rev() {
@@ -119,7 +158,7 @@ impl Pool {
             }
 
             if !changed {
-                pd.commit_manifest(|body, _bitmap| {
+                self.commit_on_pd(pd, |body, _bitmap| {
                     body.spare_pct = spare_pct;
                     Ok(())
                 })?;
@@ -199,7 +238,12 @@ impl Pool {
 
     fn set_pd_failed_flag(&self, pd_id: PdId, failed: bool) -> ChunkletResult<()> {
         let _commit = self.manifest_lock.lock();
-        let (mut pd_list, affected, mut best_effort) = {
+        self.set_failed_flag_locked(pd_id, failed)
+    }
+
+    /// The caller holds `manifest_lock`.
+    fn set_failed_flag_locked(&self, pd_id: PdId, failed: bool) -> ChunkletResult<()> {
+        let affected = {
             let s = self.state.read();
             let known = s.pd_seq_to_id.values().any(|id| *id == pd_id);
             if !known {
@@ -227,34 +271,56 @@ impl Pool {
                 })
                 .collect::<Vec<_>>();
             affected.sort_by_key(|(ld_id, _)| *ld_id);
-            (s.pd_list.clone(), affected, s.failed_pds())
+            affected
         };
         let _io_guards = affected
             .iter()
             .map(|(_, runtime)| runtime.io_lock.write())
             .collect::<Vec<_>>();
-        for entry in &mut pd_list {
-            if entry.pd_id == pd_id {
-                if failed {
-                    entry.flags |= pool_pd_flags::FAILED;
-                } else {
-                    entry.flags &= !pool_pd_flags::FAILED;
-                }
-            }
-        }
-        // When *failing* a PD, the target's own device may be physically gone
-        // (disk pulled) — its superblock write EIOs. The FAILED flag recorded on
-        // the healthy PDs is the authoritative record a later `open` /
-        // `open_with_missing` reads. Clearing a failed mark still requires the
-        // target's own commit to land.
+        let mut view = self.current_view()?;
+        let entry = view.pd_list.iter_mut().find(|e| e.pd_id == pd_id);
+        let entry = entry.expect("checked above");
+        let before = entry.flags;
         if failed {
-            best_effort.insert(pd_id);
+            entry.flags |= pool_pd_flags::FAILED;
         } else {
-            best_effort.remove(&pd_id);
+            // An LD without redundancy takes no write that skips a member.
+            let s = self.state.read();
+            let has_strips = s.ld_list.lds.iter().any(|desc| {
+                !matches!(desc.raid_level, RaidLevel::Plain | RaidLevel::Raid0)
+                    && desc.members.iter().any(|m| m.pd == pd_id)
+            });
+            let missed =
+                before & pool_pd_flags::MISSED_WRITES != 0 || s.pds[&pd_id].is_out_of_date();
+            if missed && has_strips {
+                return Err(ChunkletError::Invariant(format!(
+                    "PD {} missed writes, its data is out of date: rebuild its LDs first",
+                    pd_id
+                )));
+            }
+            entry.flags &= !RECORDED;
         }
-        self.commit_pd_list(&pd_list, &best_effort)?;
+        let now = entry.flags;
+        if now != before || !failed {
+            // To clear the mark the PD itself has to take it back.
+            let must_land = (!failed).then_some(pd_id);
+            self.commit_view(&view, &BitmapEdits::new(), must_land)?;
+        }
+        self.faults.unrecorded.update(|unrecorded| {
+            if !failed || now & RECORDED == RECORDED {
+                // No write goes there any more, or it may.
+                unrecorded.remove(&pd_id);
+            } else {
+                // Before any handle can write without it.
+                unrecorded.insert(pd_id);
+            }
+        });
         let mut s = self.state.write();
-        s.set_pd_list(pd_list);
+        s.set_pd_list(view.pd_list);
+        if !failed {
+            s.returned.remove(&pd_id);
+            s.pds[&pd_id].set_out_of_date(false);
+        }
         s.pd_health.insert(
             pd_id,
             if failed {

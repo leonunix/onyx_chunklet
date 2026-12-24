@@ -133,7 +133,7 @@ impl LdRaid5 {
                 }
             }
         }
-        self.report_suspects(suspects);
+        self.faults.report(suspects);
         result
     }
 }

@@ -5,8 +5,11 @@
 
 mod common;
 
-use common::{make_pool, pattern};
-use onyx_chunklet::io::{IoBackendKind, RawDevice};
+use std::sync::Arc;
+
+use common::fault::FaultInjectingBackend;
+use common::{make_pool, open_full, pattern};
+use onyx_chunklet::io::{IoBackend, IoBackendKind, RawDevice};
 use onyx_chunklet::pool::{LdSpec, RebalanceOptions};
 use onyx_chunklet::{LdId, Pool, PoolConfig};
 
@@ -72,6 +75,103 @@ fn rebalance_converges_and_preserves_data() {
     let mut got = vec![0u8; data.len()];
     pool.open_ld(ld).unwrap().read_at(0, &mut got).unwrap();
     assert_eq!(got, data, "data must survive rebalance");
+}
+
+/// A failed member of the same set is no reason not to move another one.
+#[test]
+fn rebalance_works_on_a_degraded_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, _paths) = make_pool(&dir, 8);
+    let ld = make_raid6(&pool, 2);
+    let data = pattern(0x56, 256 * 1024, 0);
+    pool.open_ld(ld).unwrap().write_at(0, &data).unwrap();
+    let failed = pool.find_ld(ld).unwrap().members[7].pd;
+    pool.mark_pd_failed(failed).unwrap();
+    admit_blank(&pool, &dir, "pd8");
+
+    let options = RebalanceOptions {
+        target_skew_pct: 15.0,
+        max_moves: 1,
+    };
+    assert_eq!(pool.rebalance(options).unwrap().moves_committed, 1);
+    let mut got = vec![0u8; data.len()];
+    pool.open_ld(ld).unwrap().read_at(0, &mut got).unwrap();
+    assert_eq!(got, data);
+}
+
+/// Such a chunklet has old data, which must not become good again on another PD.
+/// Its replacement is the rebuild's business.
+#[test]
+fn rebalance_does_not_copy_a_bad_chunklet() {
+    let specs = [
+        LdSpec::mirror(2, 1, 8, 12),
+        LdSpec::raid5(7, 1, 2, 12),
+        LdSpec::raid6(6, 1, 2, 12),
+    ];
+    for spec in specs {
+        let dir = tempfile::tempdir().unwrap();
+        let (pool, mut paths) = make_pool(&dir, 8);
+        let ld = pool.create_ld(spec.clone()).unwrap();
+        // The second move takes the first member of the first PD: `other` makes up
+        // for the bad chunklet, which does not count as used.
+        let other = pool.create_ld(LdSpec::mirror(2, 1, 1, 12)).unwrap();
+        let desc = pool.find_ld(ld).unwrap();
+        let first = desc.members.iter().map(|m| m.pd).min().unwrap();
+        let index = desc.members.iter().position(|m| m.pd == first).unwrap();
+        let bad = desc.members[index];
+        assert!(pool.find_ld(other).unwrap().members.iter().any(|m| m.pd == first));
+        let handle = pool.open_ld(ld).unwrap();
+        let row = (index / desc.set_size as usize) as u64;
+        let at = handle.capacity_bytes() / desc.num_rows as u64 * row;
+        handle.write_at(at, &pattern(1, 256 * 1024, 0)).unwrap();
+        pool.mark_chunklet_bad(bad.pd, bad.chunklet_index).unwrap();
+        let data = pattern(2, 256 * 1024, 0);
+        pool.open_ld(ld).unwrap().write_at(at, &data).unwrap();
+        for name in ["pd8", "pd9"] {
+            admit_blank(&pool, &dir, name);
+            paths.push(dir.path().join(name));
+        }
+        drop((handle, pool));
+
+        let pool = open_full(&paths);
+        let options = RebalanceOptions {
+            target_skew_pct: 15.0,
+            max_moves: 2,
+        };
+        assert_eq!(pool.rebalance(options).unwrap().moves_committed, 2);
+        assert_eq!(pool.find_ld(ld).unwrap().members[index], bad, "{spec:?}");
+        let handle = pool.open_ld(ld).unwrap();
+        for _ in 0..4 {
+            let mut got = vec![0u8; data.len()];
+            handle.read_at(at, &mut got).unwrap();
+            assert!(got == data, "{spec:?}");
+        }
+    }
+}
+
+/// Both new PDs are as empty. The one that it tries first fails.
+#[test]
+fn rebalance_tries_another_pd_after_one_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pool, _paths) = make_pool(&dir, 8);
+    make_raid6(&pool, 2);
+    let old: Vec<_> = pool.list_pds().iter().map(|pd| pd.pd_id).collect();
+    admit_blank(&pool, &dir, "pd8");
+    admit_blank(&pool, &dir, "pd9");
+    let now = pool.list_pds();
+    let new = now.iter().map(|pd| pd.pd_id).filter(|pd| !old.contains(pd));
+    let healthy = pool.pd(old[0]).unwrap().backend();
+    let faulty = FaultInjectingBackend::new(healthy, new.min().unwrap(), 0);
+    let faulty: Arc<dyn IoBackend> = Arc::new(faulty);
+    for pd in &now {
+        pool.pd(pd.pd_id).unwrap().set_backend(faulty.clone());
+    }
+    let options = || RebalanceOptions {
+        target_skew_pct: 15.0,
+        max_moves: 1,
+    };
+    pool.rebalance(options()).unwrap_err();
+    assert_eq!(pool.rebalance(options()).unwrap().moves_committed, 1);
 }
 
 #[test]

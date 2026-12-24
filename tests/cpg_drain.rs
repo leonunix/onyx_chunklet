@@ -1,14 +1,20 @@
 //! P7 tests: CPG creation + LD-in-CPG, plus PD drain.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+mod common;
 
-use onyx_chunklet::io::RawDevice;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Once};
+use std::time::Duration;
+
+use onyx_chunklet::io::{IoBackend, RawDevice, StripWrite};
 use onyx_chunklet::metrics::PdOperationalState;
 use onyx_chunklet::pool::{CpgSpec, LdSpec};
 use onyx_chunklet::types::{ChunkletState, HaDomain, RaidLevel};
 use onyx_chunklet::{Pool, PoolConfig};
 use tempfile::TempDir;
+
+use common::fault::FaultInjectingBackend;
+use common::pattern;
 
 const PD_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -199,6 +205,106 @@ fn drain_pd_migrates_mirror_lds() {
     assert_eq!(readback, payload);
 }
 
+/// The drained PD can hold data or parity, and another one of the set can be gone.
+#[test]
+fn drain_pd_migrates_parity_lds() {
+    let raid5 = (0..4).map(|i| (LdSpec::raid5(3, 1, 1, 0), i, None));
+    let raid6 = (0..5).flat_map(|i| {
+        let failed = [None, Some((i + 1) % 5), Some((i + 3) % 5)];
+        failed.map(|failed| (LdSpec::raid6(3, 1, 1, 0), i, failed))
+    });
+    std::thread::scope(|s| {
+        for (spec, drained, failed) in raid5.chain(raid6) {
+            s.spawn(move || {
+                let what = format!("{:?}: {drained} {failed:?}", spec.raid_level);
+                let dir = TempDir::new().unwrap();
+                let (pool, _) = make_pool(&dir, 9);
+                let id = pool.create_ld(spec).unwrap();
+                let payload = pattern(1, 36 << 10, 0);
+                pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+                let members = pool.find_ld(id).unwrap().members;
+                if let Some(failed) = failed {
+                    pool.mark_pd_failed(members[failed].pd).unwrap();
+                }
+                let from = members[drained].pd;
+                pool.drain_pd(from).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let now = pool.find_ld(id).unwrap().members;
+                assert!(now.iter().all(|m| m.pd != from), "{what}");
+                // The read has to use what was migrated.
+                let other = (0..members.len()).find(|i| *i != drained && Some(*i) != failed);
+                pool.mark_pd_failed(members[other.unwrap()].pd).unwrap();
+                let mut got = vec![0u8; payload.len()];
+                pool.open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+                assert!(got == payload, "{what}");
+            });
+        }
+    });
+}
+
+/// A disk is often drained because it is going bad.
+#[test]
+fn drain_pd_works_when_the_disk_cannot_be_read() {
+    for spec in [
+        LdSpec::mirror(2, 1, 1, 0),
+        LdSpec::raid5(3, 1, 1, 0),
+        LdSpec::raid6(3, 1, 1, 0),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let (pool, _) = make_pool(&dir, 6);
+        let id = pool.create_ld(spec.clone()).unwrap();
+        let payload = pattern(1, 36 << 10, 0);
+        pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+        let from = pool.find_ld(id).unwrap().members[0].pd;
+        pool.pd(from).unwrap().set_read_faulting(true);
+        pool.drain_pd(from).unwrap();
+        let mut got = vec![0u8; payload.len()];
+        pool.open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+        assert!(got == payload, "{spec:?}");
+    }
+}
+
+/// Somebody finds the drained chunklet bad while it is copied. What was copied then is
+/// not good either.
+#[test]
+fn drain_pd_does_not_make_a_bad_chunklet_a_good_one() {
+    let dir = TempDir::new().unwrap();
+    let (pool, _) = make_pool(&dir, 6);
+    let id = pool.create_ld(LdSpec::raid5(3, 1, 1, 0)).unwrap();
+    let payload = pattern(1, 36 << 10, 0);
+    pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+    let bad = pool.find_ld(id).unwrap().members[0];
+    let pd = pool.pd(bad.pd).unwrap();
+    pd.write_chunklet_user(bad.chunklet_index, 0, &[7; 4096]).unwrap();
+
+    let (reached, copying) = mpsc::channel();
+    let once = Once::new();
+    let never = move |op: &StripWrite<'_>| {
+        if op.in_chunklet_off >= 5 << 20 {
+            once.call_once(|| {
+                reached.send(()).unwrap();
+                // Until the mark waits for the end of the copy.
+                std::thread::sleep(Duration::from_millis(300));
+            });
+        }
+        false
+    };
+    let watched = FaultInjectingBackend::new_where(pd.backend(), Box::new(never), 0);
+    let watched: Arc<dyn IoBackend> = Arc::new(watched);
+    for info in pool.list_pds() {
+        pool.pd(info.pd_id).unwrap().set_backend(watched.clone());
+    }
+    std::thread::scope(|s| {
+        let drain = s.spawn(|| pool.drain_pd(bad.pd));
+        copying.recv().unwrap();
+        pool.mark_chunklet_bad(bad.pd, bad.chunklet_index).unwrap();
+        drain.join().unwrap().unwrap_err();
+    });
+    pool.drain_pd(bad.pd).unwrap();
+    let mut got = vec![0u8; payload.len()];
+    pool.open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+    assert!(got == payload);
+}
+
 #[test]
 fn drain_pd_refuses_when_plain_ld_uses_it() {
     let dir = TempDir::new().unwrap();
@@ -314,8 +420,8 @@ fn create_cpg_accepts_numa_domain() {
 /// (alive but evicted) PD marked Used, even though the descriptor no
 /// longer referenced it. After many drains a "drained" PD's bitmap
 /// would accumulate orphan-Used entries that nothing actually owned.
-/// commit_rebuild now frees those entries in the same atomic commit
-/// that marks the new chunklet Used.
+/// The rebuild now frees those entries right after the commit that marks
+/// the new chunklet Used.
 #[test]
 fn drain_frees_old_chunklets_on_drained_pd() {
     let dir = TempDir::new().unwrap();

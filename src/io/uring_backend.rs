@@ -1078,6 +1078,7 @@ fn submit_read_batch_with(
 ) -> ChunkletResult<()> {
     s.targets.reserve(ops.len());
     for op in ops.iter() {
+        op.pd.check_readable(op.chunklet_index)?;
         let abs = op.pd.chunklet_user_abs_offset(
             op.chunklet_index,
             op.in_chunklet_off,

@@ -7,9 +7,8 @@
 //! All mutating ops take `pool.manifest_lock` exclusively — concurrent
 //! `create_ld` / `drop_ld` / `admit` are serialized.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::allocator::{plan_alloc, AllocRequest, PdFreeView};
 use crate::chunklet::ChunkletHeader;
@@ -18,10 +17,11 @@ use crate::ld::descriptor::LdDescriptor;
 use crate::ld::{
     compute_strip_bytes, HealthyRead, LdMirror, LdPlain, LdRaid0, LdRaid5, LdRaid6, LogicalDisk,
 };
-use crate::pd::PhysicalDisk;
+use crate::pool::view::BitmapEdits;
 use crate::pool::{LdRuntime, Pool};
 use crate::types::{
-    ChunkletState, HaDomain, LdId, LdRole, PdId, RaidLevel, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE,
+    ChunkletState, HaDomain, LdId, LdMember, LdRole, RaidLevel, CHUNKLET_HEADER_BYTES,
+    CHUNKLET_SIZE,
 };
 use crate::write_path as wp;
 
@@ -51,17 +51,46 @@ pub fn unlocked_healthy_reads_enabled() -> bool {
 struct RuntimeLogicalDisk {
     inner: Arc<dyn LogicalDisk>,
     runtime: Arc<LdRuntime>,
+    pool: Weak<Pool>,
     opened_epoch: u64,
 }
 
 impl RuntimeLogicalDisk {
-    fn new(inner: Arc<dyn LogicalDisk>, runtime: Arc<LdRuntime>) -> Self {
+    fn new(inner: Arc<dyn LogicalDisk>, runtime: Arc<LdRuntime>, pool: Weak<Pool>) -> Self {
         let opened_epoch = runtime.snapshot_epoch();
         Self {
             inner,
             runtime,
+            pool,
             opened_epoch,
         }
+    }
+
+    /// Have it on disk which PDs miss writes, see [`Pool::record_missed_writes`].
+    /// A write does this first, for the PDs it is going to leave out, and in
+    /// [`Self::finish_write`]. The caller holds no guard of the LD.
+    fn record_missed_writes(&self) -> ChunkletResult<()> {
+        match self.runtime.faults.unrecorded.is_empty() {
+            true => Ok(()),
+            false => self.pool()?.record_missed_writes(),
+        }
+    }
+
+    /// A write is done only when it is on disk who missed it. That can also be the
+    /// case after one that failed.
+    fn finish_write(&self, result: ChunkletResult<()>) -> ChunkletResult<()> {
+        let mut recorded = self.record_missed_writes();
+        if !self.runtime.faults.unrecorded_members.is_empty() {
+            let members = self.pool()?.record_missed_members(self.id(), &self.runtime);
+            recorded = recorded.and(members);
+        }
+        result.and(recorded)
+    }
+
+    fn pool(&self) -> ChunkletResult<Arc<Pool>> {
+        self.pool.upgrade().ok_or_else(|| {
+            ChunkletError::Invariant(format!("LD {} write on a closed pool", self.id()))
+        })
     }
 
     /// The healthy-only read, when the switch is on. `true` = `ops` are read
@@ -154,19 +183,24 @@ impl LogicalDisk for RuntimeLogicalDisk {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()> {
+        self.record_missed_writes()?;
         self.runtime.check_open(self.id(), self.opened_epoch)?;
-        let _lifecycle = self.runtime.io_lock.read();
-        let (first, last) = self.range_keys(offset, buf.len());
-        let _range = self.runtime.range_locks.write_key_range(first, last);
-        self.runtime.check_open(self.id(), self.opened_epoch)?;
-        self.inner.write_at(offset, buf)
+        let result = {
+            let _lifecycle = self.runtime.io_lock.read();
+            let (first, last) = self.range_keys(offset, buf.len());
+            let _range = self.runtime.range_locks.write_key_range(first, last);
+            self.runtime.check_open(self.id(), self.opened_epoch)?;
+            self.inner.write_at(offset, buf)
+        };
+        self.finish_write(result)
     }
 
     fn write_many_at(&self, ops: &[(u64, &[u8])]) -> ChunkletResult<()> {
+        self.record_missed_writes()?;
         let total_started = std::time::Instant::now();
         self.runtime.check_open(self.id(), self.opened_epoch)?;
         let lifecycle_started = std::time::Instant::now();
-        let _lifecycle = self.runtime.io_lock.read();
+        let lifecycle = self.runtime.io_lock.read();
         let lifecycle_wait = lifecycle_started.elapsed();
         let keys_started = std::time::Instant::now();
         let mut keys = Vec::new();
@@ -183,6 +217,7 @@ impl LogicalDisk for RuntimeLogicalDisk {
         let result = self.inner.write_many_at(ops);
         let inner_elapsed = inner_started.elapsed();
         drop(range_guards);
+        drop(lifecycle);
         let total_elapsed = total_started.elapsed();
         // Counters, not just the warn below: this wrapper was 44 % of the LV3
         // call on the box and no snapshot could see it.
@@ -206,7 +241,7 @@ impl LogicalDisk for RuntimeLogicalDisk {
                 "slow runtime LD write_many"
             );
         }
-        result
+        self.finish_write(result)
     }
 
     fn flush(&self) -> ChunkletResult<()> {
@@ -458,7 +493,7 @@ impl Pool {
                 mirror.attach_shared(
                     runtime.stripe_locks.clone(),
                     runtime.rebuild.clone(),
-                    runtime.suspect_tx.clone(),
+                    runtime.faults.clone(),
                 );
                 Arc::new(mirror)
             }
@@ -467,7 +502,7 @@ impl Pool {
                 raid5.attach_shared(
                     runtime.stripe_locks.clone(),
                     runtime.rebuild.clone(),
-                    runtime.suspect_tx.clone(),
+                    runtime.faults.clone(),
                 );
                 Arc::new(raid5)
             }
@@ -480,16 +515,20 @@ impl Pool {
                 // Share the runtime's stripe-lock table + rebuild cell so an
                 // online rebuild's shadow backfill serializes with this handle's
                 // writes and foreground writes can write-forward below the cursor;
-                // plus the fast-isolation sender for inline-degrade reporting.
+                // plus the pool's reporter for inline-degraded writes.
                 raid6.attach_shared(
                     runtime.stripe_locks.clone(),
                     runtime.rebuild.clone(),
-                    runtime.suspect_tx.clone(),
+                    runtime.faults.clone(),
                 );
                 Arc::new(raid6)
             }
         };
-        Ok(Arc::new(RuntimeLogicalDisk::new(inner, runtime)))
+        Ok(Arc::new(RuntimeLogicalDisk::new(
+            inner,
+            runtime,
+            self.me.clone(),
+        )))
     }
 
     /// Drop an LD: free all its chunklets and remove from the pool's LD list.
@@ -503,49 +542,23 @@ impl Pool {
             .cloned()
             .ok_or_else(|| ChunkletError::Invariant(format!("LD {} runtime not found", id)))?;
         let _io = runtime.io_lock.write();
-        let (removed, new_ld_bytes) = {
-            let s = self.state.read();
-            let removed = s
-                .ld_list
-                .find(id)
-                .cloned()
+        let mut view = self.current_view()?;
+        let removed = {
+            let mut next = self.state.read().ld_list.clone();
+            let removed = next
+                .remove(id)
                 .ok_or_else(|| ChunkletError::Invariant(format!("LD {} not found", id)))?;
-            let mut next = s.ld_list.clone();
-            next.remove(id);
-            (removed, next.encode()?)
+            view.ld_list = next.encode()?;
+            removed
         };
-
-        let mut by_pd: BTreeMap<PdId, Vec<u32>> = BTreeMap::new();
+        let mut freed = BitmapEdits::new();
         for m in &removed.members {
-            by_pd.entry(m.pd).or_default().push(m.chunklet_index);
+            freed
+                .entry(m.pd)
+                .or_default()
+                .push((m.chunklet_index, ChunkletState::Free));
         }
-        let pds_snapshot = self.state.read().pds.clone();
-        for (pd_id, chunklets) in &by_pd {
-            let pd = pds_snapshot.get(pd_id).ok_or_else(|| {
-                ChunkletError::Invariant(format!("LD member references unknown PD {}", pd_id))
-            })?;
-            let new_ld_bytes_clone = new_ld_bytes.clone();
-            let chunklets_clone = chunklets.clone();
-            pd.commit_manifest(move |body, bitmap| {
-                for &idx in &chunklets_clone {
-                    bitmap.set(idx, ChunkletState::Free)?;
-                }
-                body.ld_list_bytes = new_ld_bytes_clone;
-                Ok(())
-            })?;
-        }
-        // PDs that don't own any chunklet of this LD still need their
-        // ld_list_bytes refreshed to drop the descriptor.
-        for (pd_id, pd) in &pds_snapshot {
-            if by_pd.contains_key(pd_id) {
-                continue;
-            }
-            let new_ld_bytes_clone = new_ld_bytes.clone();
-            pd.commit_manifest(move |body, _bitmap| {
-                body.ld_list_bytes = new_ld_bytes_clone;
-                Ok(())
-            })?;
-        }
+        self.commit_view(&view, &freed, None)?;
         runtime.mark_dropped();
         let mut s = self.state.write();
         s.ld_list.remove(id);
@@ -574,7 +587,7 @@ impl Pool {
         // Rebuild bumps existing members' `generation`, and we must not
         // regress those between cloning and re-encoding the descriptor.
         let _commit = self.manifest_lock.lock();
-        let (runtime, existing, ld_list_snapshot, pds_snapshot) = {
+        let (runtime, existing) = {
             let s = self.state.read();
             let runtime =
                 s.ld_runtime.get(&id).cloned().ok_or_else(|| {
@@ -585,7 +598,7 @@ impl Pool {
                 .find(id)
                 .cloned()
                 .ok_or_else(|| ChunkletError::Invariant(format!("LD {} not found", id)))?;
-            (runtime, existing, s.ld_list.clone(), s.pds.clone())
+            (runtime, existing)
         };
         let _io = runtime.io_lock.read();
 
@@ -626,32 +639,9 @@ impl Pool {
         new_desc.num_rows = new_num_rows;
         new_desc.members.extend(plan.members);
 
-        let mut next = ld_list_snapshot;
-        next.upsert(new_desc.clone());
-        let new_ld_bytes = next.encode()?;
-
         // Only freshly-allocated members get header writes + bitmap flips.
         // Touching old members would clobber their rebuild `generation`.
-        let mut new_chunklets_by_pd: BTreeMap<PdId, Vec<(u32, LdRole)>> = BTreeMap::new();
-        for m in &new_desc.members[existing.members.len()..] {
-            new_chunklets_by_pd
-                .entry(m.pd)
-                .or_default()
-                .push((m.chunklet_index, m.role));
-        }
-
-        if let Err(e) = self.do_per_pd_commits(
-            &new_desc,
-            &new_chunklets_by_pd,
-            &pds_snapshot,
-            &new_ld_bytes,
-        ) {
-            tracing::error!(
-                "extend_ld failed mid-commit; in-memory was not published, on-disk may be inconsistent: {}",
-                e
-            );
-            return Err(e);
-        }
+        self.commit_allocation(&new_desc, &new_desc.members[existing.members.len()..])?;
 
         let new_capacity = new_desc.capacity_bytes()?;
         self.state.write().ld_list.upsert(new_desc);
@@ -681,43 +671,14 @@ impl Pool {
             .collect())
     }
 
-    /// Persist a freshly-allocated LD: write chunklet headers, mark bitmap
-    /// entries Used, and update every PD's `ld_list_bytes` to include the new
-    /// descriptor. Single mid-commit failure rolls back in-memory state and
-    /// returns the error; on-disk repair is a P5+ tooling task.
     fn commit_new_ld(&self, desc: LdDescriptor) -> ChunkletResult<()> {
-        let new_ld_bytes = {
-            let s = self.state.read();
-            let mut next = s.ld_list.clone();
-            next.upsert(desc.clone());
-            next.encode()?
-        };
-
-        let mut new_chunklets_by_pd: BTreeMap<PdId, Vec<(u32, LdRole)>> = BTreeMap::new();
-        for m in &desc.members {
-            new_chunklets_by_pd
-                .entry(m.pd)
-                .or_default()
-                .push((m.chunklet_index, m.role));
-        }
-
-        let pds_snapshot = self.state.read().pds.clone();
-        let commit_result =
-            self.do_per_pd_commits(&desc, &new_chunklets_by_pd, &pds_snapshot, &new_ld_bytes);
-
-        if let Err(e) = commit_result {
-            tracing::error!(
-                "create_ld failed mid-commit; in-memory was not published, on-disk may be inconsistent: {}",
-                e
-            );
-            return Err(e);
-        }
+        self.commit_allocation(&desc, &desc.members)?;
         let mut s = self.state.write();
         s.ld_list.upsert(desc.clone());
         s.ld_runtime.insert(
             desc.id,
             Arc::new(LdRuntime::new(
-                self.suspect_tx.clone(),
+                self.faults.clone(),
                 // Same policy the open path applied to the pre-existing LDs, so
                 // an LD created mid-life is not locked differently from the same
                 // LD after the next reopen.
@@ -731,43 +692,37 @@ impl Pool {
         Ok(())
     }
 
-    fn do_per_pd_commits(
-        &self,
-        desc: &LdDescriptor,
-        chunklets_by_pd: &BTreeMap<PdId, Vec<(u32, LdRole)>>,
-        pds_snapshot: &BTreeMap<PdId, Arc<PhysicalDisk>>,
-        new_ld_bytes: &[u8],
-    ) -> ChunkletResult<()> {
-        for (pd_id, pd) in pds_snapshot {
-            let owned = chunklets_by_pd.get(pd_id);
-
-            if let Some(members) = owned {
-                for &(chunklet_idx, role) in members {
-                    let header = ChunkletHeader {
-                        owner_ld: desc.id,
-                        chunklet_index: chunklet_idx,
-                        role,
-                        // Fresh allocation: descriptor stamps generation=0
-                        // for every member at create_ld time, so the chunklet
-                        // header matches.
-                        generation: 0,
-                    };
-                    pd.write_chunklet_header(chunklet_idx, &header.encode())?;
-                }
-                pd.sync()?;
-            }
-
-            let owned = owned.cloned().unwrap_or_default();
-            let new_ld_bytes_v = new_ld_bytes.to_vec();
-            pd.commit_manifest(move |body, bitmap| {
-                for (chunklet_idx, _role) in &owned {
-                    bitmap.set(*chunklet_idx, ChunkletState::Used)?;
-                }
-                body.ld_list_bytes = new_ld_bytes_v;
-                Ok(())
-            })?;
+    /// Persist `desc` with the freshly allocated members `new`: their chunklet
+    /// headers, then in one change of the pool's lists the descriptor and the
+    /// `Used` marks. The caller publishes it in memory.
+    fn commit_allocation(&self, desc: &LdDescriptor, new: &[LdMember]) -> ChunkletResult<()> {
+        let mut view = self.current_view()?;
+        let pds = {
+            let s = self.state.read();
+            let mut next = s.ld_list.clone();
+            next.upsert(desc.clone());
+            view.ld_list = next.encode()?;
+            s.pds.clone()
+        };
+        let mut used = BitmapEdits::new();
+        for m in new {
+            let header = ChunkletHeader {
+                owner_ld: desc.id,
+                chunklet_index: m.chunklet_index,
+                role: m.role,
+                // Fresh allocation: descriptor stamps generation=0 for every
+                // member, so the chunklet header matches.
+                generation: 0,
+            };
+            pds[&m.pd].write_chunklet_header(m.chunklet_index, &header.encode())?;
+            used.entry(m.pd)
+                .or_default()
+                .push((m.chunklet_index, ChunkletState::Used));
         }
-        Ok(())
+        for pd_id in used.keys() {
+            pds[pd_id].sync()?;
+        }
+        self.commit_view(&view, &used, None)
     }
 }
 

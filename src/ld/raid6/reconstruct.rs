@@ -4,6 +4,8 @@
 use super::*;
 
 impl LdRaid6 {
+    /// Encode P from all K data strips at `in_chunklet_off`, reconstructing those that
+    /// are lost.
     pub fn encode_p_strip(
         &self,
         set_idx: usize,
@@ -13,13 +15,13 @@ impl LdRaid6 {
         out.fill(0);
         let mut tmp = vec![0u8; out.len()];
         for pos in 0..self.data_per_set {
-            self.read_data_strip(set_idx, pos, in_chunklet_off, &mut tmp)?;
+            self.read_or_reconstruct(set_idx, pos, in_chunklet_off, &mut tmp)?;
             gf256::xor_into(out, &tmp);
         }
         Ok(())
     }
 
-    /// Encode Q from all K data strips at `in_chunklet_off`.
+    /// [`Self::encode_p_strip`] for Q.
     pub fn encode_q_strip(
         &self,
         set_idx: usize,
@@ -29,10 +31,24 @@ impl LdRaid6 {
         out.fill(0);
         let mut tmp = vec![0u8; out.len()];
         for pos in 0..self.data_per_set {
-            self.read_data_strip(set_idx, pos, in_chunklet_off, &mut tmp)?;
+            self.read_or_reconstruct(set_idx, pos, in_chunklet_off, &mut tmp)?;
             gf256::mul_xor_into(out, &tmp, gf256::g_pow(pos));
         }
         Ok(())
+    }
+
+    fn read_or_reconstruct(
+        &self,
+        set_idx: usize,
+        data_pos: usize,
+        in_chunklet_off: u64,
+        out: &mut [u8],
+    ) -> ChunkletResult<()> {
+        if self.has_data(self.member_idx_data(set_idx, data_pos)) {
+            self.read_data_strip(set_idx, data_pos, in_chunklet_off, out)
+        } else {
+            self.reconstruct_data_range(set_idx, data_pos, in_chunklet_off, out)
+        }
     }
 
     pub fn stripes_per_chunklet(&self) -> u64 {
@@ -48,43 +64,23 @@ impl LdRaid6 {
     }
 
     /// Generic per-member rebuild helper: dispatches to the right reconstruct
-    /// path based on member role + how many failures share this set.
+    /// path based on member role + what else of the set is lost. The member itself
+    /// can still be there, on a PD that is drained.
     pub fn reconstruct_member_strip(
         &self,
-        failed_member_idx: usize,
+        member_idx: usize,
         in_chunklet_off: u64,
         out: &mut [u8],
     ) -> ChunkletResult<()> {
         let n = self.desc.set_size as usize;
-        let set_idx = failed_member_idx / n;
-        let pos = failed_member_idx % n;
+        let set_idx = member_idx / n;
+        let pos = member_idx % n;
         if pos == self.data_per_set {
             self.encode_p_strip(set_idx, in_chunklet_off, out)
         } else if pos == self.data_per_set + 1 {
             self.encode_q_strip(set_idx, in_chunklet_off, out)
         } else {
-            // Data position. Check how many data positions in this set are
-            // failed: 1 → use P; 2 → use PQ-solve and pick the right output.
-            let failed = self.failed_data_positions(set_idx);
-            if failed.len() == 1 && failed[0] == pos {
-                self.reconstruct_one_data(set_idx, pos, in_chunklet_off, out)
-            } else if failed.len() == 2 && failed.contains(&pos) {
-                let (x, y) = (failed[0], failed[1]);
-                let (dx, dy) =
-                    self.reconstruct_two_data(set_idx, x, y, in_chunklet_off, out.len())?;
-                if pos == x {
-                    out.copy_from_slice(&dx);
-                } else {
-                    out.copy_from_slice(&dy);
-                }
-                Ok(())
-            } else {
-                Err(ChunkletError::Invariant(format!(
-                    "Raid6 set {} has {} failed data positions (need <= 2 with this position included)",
-                    set_idx,
-                    failed.len()
-                )))
-            }
+            self.reconstruct_data_range(set_idx, pos, in_chunklet_off, out)
         }
     }
 
@@ -148,55 +144,6 @@ impl LdRaid6 {
             *byte = gf256::mul(*byte, g_neg_x);
         }
         Ok(())
-    }
-
-    /// Reconstruct one unmodified-failed data position. Picks the cheapest
-    /// surviving parity (P preferred over Q since XOR is cheaper than the
-    /// Q-based formula). Used by the partial-stripe RW write path when
-    /// computing new parity needs the old value of a failed PD's strip.
-    pub(super) fn reconstruct_unmodified_data(
-        &self,
-        set_idx: usize,
-        missing_data_pos: usize,
-        in_chunklet_off: u64,
-        out: &mut [u8],
-    ) -> ChunkletResult<()> {
-        let failed = self.failed_data_positions(set_idx);
-        let p_ok = !self.parity_p_failed(set_idx);
-        let q_ok = !self.parity_q_failed(set_idx);
-
-        if failed.len() == 2 {
-            // Both data losses share this set — single-parity reconstruct
-            // can't isolate them. Use the PQ system (needs both parities).
-            if !(p_ok && q_ok) {
-                return Err(ChunkletError::Invariant(format!(
-                    "Raid6 set {}: 2 data losses + parity loss exceeds redundancy",
-                    set_idx
-                )));
-            }
-            let (x, y) = (failed[0], failed[1]);
-            let (dx, dy) = self.reconstruct_two_data(set_idx, x, y, in_chunklet_off, out.len())?;
-            if missing_data_pos == x {
-                out.copy_from_slice(&dx);
-            } else if missing_data_pos == y {
-                out.copy_from_slice(&dy);
-            } else {
-                return Err(ChunkletError::Invariant(format!(
-                    "reconstruct_unmodified_data pos {} not in failed set {:?}",
-                    missing_data_pos, failed
-                )));
-            }
-            Ok(())
-        } else if p_ok {
-            self.reconstruct_one_data(set_idx, missing_data_pos, in_chunklet_off, out)
-        } else if q_ok {
-            self.reconstruct_one_data_via_q(set_idx, missing_data_pos, in_chunklet_off, out)
-        } else {
-            Err(ChunkletError::Invariant(format!(
-                "Raid6 set {}: cannot reconstruct (no surviving parity)",
-                set_idx
-            )))
-        }
     }
 
     /// Reconstruct two missing data positions x < y via the PQ system.

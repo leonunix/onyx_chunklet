@@ -46,11 +46,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crossbeam_channel::Sender;
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::AlignedBuf;
-use crate::ld::degrade::{absorb_degraded, is_runtime_read_fault, SuspectMember};
+use crate::ld::degrade::{
+    is_runtime_read_fault, FaultReporter, SuspectMember,
+};
 use crate::ld::descriptor::LdDescriptor;
 use crate::ld::{
     compute_strip_bytes, parallel_strip_reads, resolve_members, submit_strip_writes_detailed,
@@ -79,11 +80,9 @@ pub struct LdMirror {
     stripe_locks: Arc<StripeLockTable>,
     /// Online-rebuild plan cell (shared via `attach_shared`; default empty).
     rebuild: RebuildCell,
-    /// Fast-isolation channel (shared via `attach_shared`; `None` for a bare
-    /// `open`/`open_with_health` handle not owned by a pool reactor, e.g. a unit
-    /// test). An inline-degraded write sends the failed member here so onyx
-    /// isolates it in ~ms. Best-effort: a full/disconnected channel is ignored.
-    suspect_tx: Option<Sender<SuspectMember>>,
+    /// Where an IO that rode through on another copy reports the failed member
+    /// (shared via `attach_shared`; the default tells nobody).
+    faults: FaultReporter,
 }
 
 impl LdMirror {
@@ -142,7 +141,7 @@ impl LdMirror {
             read_cursors,
             stripe_locks: Arc::new(StripeLockTable::new()),
             rebuild: new_rebuild_cell(),
-            suspect_tx: None,
+            faults: FaultReporter::default(),
         })
     }
 
@@ -157,23 +156,11 @@ impl LdMirror {
         &mut self,
         stripe_locks: Arc<StripeLockTable>,
         rebuild: RebuildCell,
-        suspect_tx: Sender<SuspectMember>,
+        faults: FaultReporter,
     ) {
         self.stripe_locks = stripe_locks;
         self.rebuild = rebuild;
-        self.suspect_tx = Some(suspect_tx);
-    }
-
-    /// Best-effort report of members that failed a write but were absorbed by
-    /// surviving redundancy, so onyx's reactor can isolate them fast. A missing
-    /// or disconnected channel is ignored (a bare test handle, or a shut-down
-    /// reactor) — correctness of the current write already held on the survivors.
-    fn report_suspects(&self, suspects: Vec<SuspectMember>) {
-        if let Some(tx) = &self.suspect_tx {
-            for s in suspects {
-                let _ = tx.try_send(s);
-            }
-        }
+        self.faults = faults;
     }
 
     /// Mirror the just-written segments to the online-rebuild shadow copies for
@@ -333,8 +320,9 @@ impl LdMirror {
             if m == failed_member_idx {
                 continue;
             }
-            if let Some(pd) = self.members[m].as_ref() {
-                let chunklet_idx = self.desc.members[m].chunklet_index;
+            let chunklet_idx = self.desc.members[m].chunklet_index;
+            let copy = self.members[m].as_ref();
+            if let Some(pd) = copy.filter(|pd| pd.is_up_to_date(chunklet_idx)) {
                 return pd.read_chunklet_user(chunklet_idx, in_chunklet_off, out);
             }
         }
@@ -378,10 +366,8 @@ impl LdMirror {
     /// instead of one submit per 4 KiB strip.
     /// Expand a batch into one `StripWrite` per (segment × live copy), plus the
     /// per-segment stripe keys, the per-op redundancy-group index (`group_of`,
-    /// one compact group per stripe segment), and each group's runtime failure
-    /// budget (`max_fail = live_copies − 1`). The last two feed
-    /// [`absorb_degraded`] so a within-budget subset of member EIOs rides
-    /// through on the surviving copies instead of failing the write.
+    /// one compact group per stripe segment), and the set each group is in. The
+    /// last two feed [`Self::absorb`].
     #[allow(clippy::type_complexity)]
     fn collect_strip_writes<'a>(
         &self,
@@ -391,10 +377,10 @@ impl LdMirror {
             Vec::with_capacity(ops.len() * self.desc.set_size as usize);
         let mut stripe_keys: Vec<u64> = Vec::new();
         let mut group_of: Vec<u32> = Vec::new();
-        let mut max_fail: Vec<u32> = Vec::new();
+        let mut sets: Vec<u32> = Vec::new();
         for (offset, buf) in ops {
             self.for_each_segment(*offset, buf.len(), |row, set, off_in_c, range| {
-                let group = max_fail.len() as u32;
+                let group = sets.len() as u32;
                 stripe_keys.push(self.stripe_key(row, set, off_in_c));
                 let before = writes.len();
                 for member_idx in self.member_indices_for(row, set) {
@@ -408,20 +394,31 @@ impl LdMirror {
                         group_of.push(group);
                     }
                 }
-                let copies = (writes.len() - before) as u32;
-                if copies == 0 {
+                if writes.len() == before {
                     return Err(ChunkletError::Invariant(format!(
                         "Mirror set (row={}, set={}) write: no live copy",
                         row, set
                     )));
                 }
-                // ≥1 surviving copy keeps the segment durable, so a `copies`-way
-                // mirror segment tolerates `copies - 1` runtime member failures.
-                max_fail.push(copies - 1);
+                sets.push((row * self.desc.row_size as usize + set) as u32);
                 Ok(())
             })?;
         }
-        Ok((writes, stripe_keys, group_of, max_fail))
+        Ok((writes, stripe_keys, group_of, sets))
+    }
+
+    /// Let member EIOs ride through on the surviving copies instead of failing the
+    /// write. The last two arguments are from [`Self::collect_strip_writes`].
+    fn absorb(
+        &self,
+        ops: &[StripWrite<'_>],
+        results: &[ChunkletResult<()>],
+        group_of: &[u32],
+        sets: &[u32],
+    ) -> ChunkletResult<()> {
+        let set_of = |group| sets[group as usize] as usize;
+        self.faults
+            .absorb(&self.desc, &self.members, ops, results, group_of, set_of)
     }
 
     /// Carve `buf` into one `StripRead` per strip segment, appended to `out`.
@@ -521,7 +518,7 @@ impl LdMirror {
                 break;
             }
         }
-        self.report_suspects(suspects);
+        self.faults.report(suspects);
         result
     }
 
@@ -674,15 +671,14 @@ impl LogicalDisk for LdMirror {
         // A single contiguous op walks distinct strips, so its segments never
         // collide — collect them all, take every stripe lock once, and fan the
         // whole write to every live copy in one cross-PD submit.
-        let (writes, stripe_keys, group_of, max_fail) =
+        let (writes, stripe_keys, group_of, sets) =
             self.collect_strip_writes(&[(offset, buf)])?;
         let _guards = self.stripe_locks.write_keys(&stripe_keys);
         // Per-op results (not first-error): a single mirror leg's runtime EIO is
         // absorbed as long as ≥1 copy of each segment survived. Failed members
         // are reported for fast isolation + rebuild.
         let results = submit_strip_writes_detailed(&writes);
-        let suspects = absorb_degraded(&writes, &results, &group_of, &max_fail)?;
-        self.report_suspects(suspects);
+        self.absorb(&writes, &results, &group_of, &sets)?;
         self.write_forward(&[(offset, buf)]);
         Ok(())
     }
@@ -774,7 +770,7 @@ impl LogicalDisk for LdMirror {
         // a coalesced multi-strip flush span becomes ONE cross-PD submit
         // instead of one submit per 4 KiB page.
         let plan_started = std::time::Instant::now();
-        let (writes, stripe_keys, group_of, max_fail) = self.collect_strip_writes(effective_ops)?;
+        let (writes, stripe_keys, group_of, sets) = self.collect_strip_writes(effective_ops)?;
         let plan_elapsed = plan_started.elapsed();
         let stripe_started = std::time::Instant::now();
         let stripe_guards = self.stripe_locks.write_keys(&stripe_keys);
@@ -783,7 +779,7 @@ impl LogicalDisk for LdMirror {
         let results = submit_strip_writes_detailed(&writes);
         let submit_elapsed = submit_started.elapsed();
         let absorb_started = std::time::Instant::now();
-        let outcome = absorb_degraded(&writes, &results, &group_of, &max_fail);
+        let outcome = self.absorb(&writes, &results, &group_of, &sets);
         let absorb_elapsed = absorb_started.elapsed();
         drop(stripe_guards);
         let total_elapsed = total_started.elapsed();
@@ -803,14 +799,9 @@ impl LogicalDisk for LdMirror {
                 "slow mirror write_many"
             );
         }
-        match outcome {
-            Ok(suspects) => {
-                self.report_suspects(suspects);
-                self.write_forward(ops);
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        outcome?;
+        self.write_forward(ops);
+        Ok(())
     }
 
     fn flush(&self) -> ChunkletResult<()> {

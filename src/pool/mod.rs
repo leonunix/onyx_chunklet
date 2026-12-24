@@ -3,34 +3,36 @@
 //! # Concurrency
 //!
 //! - `manifest_lock: Mutex<()>` — held for the entire duration of any
-//!   cross-PD commit (create, admit, future LD create / drop). Single writer
-//!   serializes commits across PDs; per-PD `commit_manifest` then runs under
-//!   it sequentially. Acquire **before** taking any PD locks.
+//!   cross-PD commit (`view::commit_view`) and of any change to a PD's bitmap.
+//!   Acquire **before** an LD's `io_lock` and before any PD lock.
 //! - `state: RwLock<PoolState>` — read for normal queries (list_pds, find_pd),
-//!   write only when adding / removing PDs from the in-memory map.
+//!   write only to publish a change that is on disk.
 //!
 //! # Invariants
 //!
 //! - All PDs in the pool share the same `pool_id` (simple-majority vote
 //!   across opened PDs; mismatch returns `PoolMismatch`).
-//! - `pd_seq_in_pool` is a stable, dense ordinal in `[0, pd_count)`. Phase 7
-//!   may add `is_drained` etc; today a PD's seq never changes after admit.
-//! - Every PD's `pd_list` describes the full set of PDs in the pool. They
-//!   should be identical at rest. `Pool::open` REJECTS any drift in
-//!   `pool_pd_count` or duplicate `pd_seq` with `PoolMismatch`;
-//!   `Pool::open_with_missing` tolerates `< quorum` missing PDs and takes
-//!   the highest-gen LD/CPG view as authoritative. Explicit Phase-7
-//!   quorum repair is still TBD.
+//! - `pd_seq_in_pool` is a stable, dense ordinal in `[0, pd_count)`.
+//! - Every PD holds a copy of the pool's lists (PDs, LDs, CPGs). They are
+//!   identical at rest; which copy counts when they are not, and how a change
+//!   reaches all of them, is in [`view`].
+//! - A PD that missed a write is marked failed on the other PDs before that
+//!   write is acknowledged (`record_missed_writes`), so an open never takes its
+//!   data for current.
 
+#[cfg(test)]
+mod crash_tests;
 mod cpg;
 mod disk;
 mod drain;
 mod fsck;
 mod ld_ops;
+mod open;
 mod rebalance;
 mod rebuild;
 mod reintegrate;
 mod scrub;
+mod view;
 
 pub use cpg::{CpgDescriptor, CpgList, CpgSpec};
 pub use disk::{AutoRecoverReport, LdRecoverReport, PdSpareRebalance, SpareRebalanceReport};
@@ -45,20 +47,21 @@ pub use scrub::{ScrubMismatch, ScrubMismatchKind, ScrubReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::RawDevice;
-use crate::ld::degrade::SuspectMember;
-use crate::ld::descriptor::LdList;
+use crate::ld::degrade::{FaultReporter, SuspectMember};
+use crate::ld::descriptor::{LdDescriptor, LdList};
 use crate::ld::StripeLockTable;
 use crate::pd::{PdInfo, PhysicalDisk};
 use crate::superblock::PoolPdEntry;
 use crate::types::{LdId, PdId, PoolId};
+
 
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
@@ -83,14 +86,19 @@ pub struct Pool {
     pool_id: PoolId,
     pub(crate) state: RwLock<PoolState>,
     pub(crate) manifest_lock: Mutex<()>,
-    /// Fast-isolation channel. An LD write that absorbs a member EIO via inline
-    /// degrade (`crate::ld::degrade`) best-effort sends the failed member here;
-    /// onyx's isolation reactor drains [`Pool::suspect_events`] and calls
-    /// `mark_pd_failed` (which bumps the LD epoch so handles reopen degraded and
-    /// a rebuild-to-spare starts). Unbounded so the write hot path never blocks;
-    /// the receiver may have no consumer (e.g. standalone chunklet tests), in
-    /// which case sends simply accumulate harmlessly.
-    suspect_tx: Sender<SuspectMember>,
+    /// For the LD handles, which report to the pool what their writes missed.
+    me: Weak<Pool>,
+    /// No change of the pool's lists goes to disk below this generation; see
+    /// [`view`].
+    min_view_gen: AtomicU64,
+    /// Where LD IO reports a member that failed it. An LD write that absorbs a
+    /// member EIO via inline degrade (`crate::ld::degrade`) best-effort sends the
+    /// failed member to `suspect_rx`; onyx's isolation reactor drains
+    /// [`Pool::suspect_events`] and calls `mark_pd_failed` (which bumps the LD
+    /// epoch so handles reopen degraded and a rebuild-to-spare starts). Unbounded
+    /// so the write hot path never blocks; without a consumer (e.g. standalone
+    /// chunklet tests) sends simply accumulate harmlessly.
+    faults: FaultReporter,
     suspect_rx: Receiver<SuspectMember>,
     /// Per-LD lock-group-shift overrides supplied at open time, kept so the
     /// create-LD path ([`ld_ops::commit_new_ld`]) builds its `LdRuntime` under
@@ -106,10 +114,11 @@ pub(crate) struct PoolState {
     /// in pd_list but not present in `Pool::open_with_missing`'s devices)
     /// have no entry here.
     pub pds: BTreeMap<PdId, Arc<PhysicalDisk>>,
+    /// See [`Pool::returned_pds`].
+    pub returned: BTreeSet<PdId>,
     pub pd_seq_to_id: BTreeMap<u32, PdId>,
     /// Authoritative PD list, missing and failed PDs included. Do not read it
-    /// back from a PD: one that was away or failed can hold an older list, and
-    /// `manifest_gen` counts per PD, so it does not tell which list is newer.
+    /// back from a PD: one that was away or failed can hold an older list.
     pub pd_list: Vec<PoolPdEntry>,
     /// Health status keyed by PdId. Every PD declared in pool's pd_list has
     /// an entry. Set to `Healthy` if the PD is in `pds`, `Failed` otherwise.
@@ -119,6 +128,9 @@ pub(crate) struct PoolState {
     pub draining: std::collections::BTreeSet<PdId>,
     /// Authoritative LD list, mirrored on every PD's manifest.
     pub ld_list: LdList,
+    /// An LD of the list as it will be, while a change of its members is on the way
+    /// to the disks.
+    pub next_ld: Option<LdDescriptor>,
     /// Shared runtime gates for LD handles. Descriptors are persistent state;
     /// runtimes are process-local guards that make all handles for one LD
     /// share IO exclusion and stale-handle detection across rebuild/drop/scrub.
@@ -182,9 +194,9 @@ pub(crate) struct ShadowTarget {
     pub pos_in_set: usize,
     pub pd: Arc<PhysicalDisk>,
     pub chunklet_index: u32,
-    /// `Some((src_pd, src_idx))` for a data-rebalance move: Phase B backfills by
-    /// COPYING the healthy source chunklet instead of reconstructing from the
-    /// set. `None` for a rebuild (source member is gone → reconstruct). The
+    /// `Some((src_pd, src_idx))` for a data-rebalance move or a drain: Phase B
+    /// backfills by COPYING the healthy source chunklet instead of reconstructing
+    /// from the set. `None` if the source member is lost (→ reconstruct). The
     /// foreground `write_forward` path is identical either way — it mirrors the
     /// just-written strip to the shadow — so only the backfill differs.
     pub copy_source: Option<(Arc<PhysicalDisk>, u32)>,
@@ -201,10 +213,12 @@ pub(crate) struct LdRuntime {
     /// Healthy reads skip `range_locks` ([`Pool::set_unlocked_reads`]).
     pub unlocked_reads: AtomicBool,
     pub rebuild: RebuildCell,
-    /// Sender end of the pool's fast-isolation channel, handed to each inner LD
-    /// via `attach_shared` so an inline-degraded write can report the failed
-    /// member without touching any pool lock on the hot path.
-    pub suspect_tx: Sender<SuspectMember>,
+    /// The pool's reporter, handed to each inner LD via `attach_shared` so an
+    /// inline-degraded write can report the failed member without touching any
+    /// pool lock on the hot path.
+    pub faults: FaultReporter,
+    /// Failed attempts of [`Pool::record_missed_members`].
+    pub failed_marks: AtomicU64,
     epoch: AtomicU64,
     dropped: AtomicBool,
 }
@@ -215,14 +229,15 @@ impl LdRuntime {
     /// it is chosen. Both tables must use the same shift: they are keyed in
     /// different spaces but a batch pays each one's footprint, and the whole point
     /// is to bound that footprint.
-    pub fn new(suspect_tx: Sender<SuspectMember>, lock_group_shift: u32) -> Self {
+    pub fn new(faults: FaultReporter, lock_group_shift: u32) -> Self {
         Self {
             io_lock: RwLock::new(()),
             range_locks: StripeLockTable::with_group_shift(lock_group_shift),
             stripe_locks: Arc::new(StripeLockTable::with_group_shift(lock_group_shift)),
             unlocked_reads: AtomicBool::new(false),
             rebuild: new_rebuild_cell(),
-            suspect_tx,
+            faults: faults.for_new_ld(),
+            failed_marks: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             dropped: AtomicBool::new(false),
         }
@@ -303,7 +318,7 @@ fn validate_lock_group_overrides(overrides: &LockGroupOverrides) -> ChunkletResu
 
 pub(crate) fn build_ld_runtime(
     ld_list: &LdList,
-    suspect_tx: &Sender<SuspectMember>,
+    faults: &FaultReporter,
     overrides: &LockGroupOverrides,
 ) -> BTreeMap<LdId, Arc<LdRuntime>> {
     ld_list
@@ -311,7 +326,7 @@ pub(crate) fn build_ld_runtime(
         .iter()
         .map(|desc| {
             let shift = lock_group_shift_for_ld(desc.id, desc.raid_level, overrides);
-            (desc.id, Arc::new(LdRuntime::new(suspect_tx.clone(), shift)))
+            (desc.id, Arc::new(LdRuntime::new(faults.clone(), shift)))
         })
         .collect()
 }
@@ -407,338 +422,50 @@ impl Pool {
             pd_seq_to_id.insert(i as u32, pd_id);
         }
 
-        let (suspect_tx, suspect_rx) = crossbeam_channel::unbounded();
-        Ok(Arc::new(Self {
-            pool_id,
-            state: RwLock::new(PoolState {
-                pd_health: pds.keys().map(|id| (*id, PdHealth::Healthy)).collect(),
-                pds,
-                pd_seq_to_id,
-                pd_list,
-                draining: std::collections::BTreeSet::new(),
-                ld_list: LdList::default(),
-                ld_runtime: BTreeMap::new(),
-                cpg_list: cpg::CpgList::default(),
-                last_reconciliation_count: 0,
-                last_fsck_reclaimed: 0,
-            }),
-            manifest_lock: Mutex::new(()),
-            suspect_tx,
-            suspect_rx,
-            // A fresh pool has no LDs yet; `create_ld` takes the per-level
-            // default. The overrides ride the OPEN that follows.
-            lock_group_overrides: LockGroupOverrides::new(),
-        }))
-    }
-
-    /// Open an existing pool from a list of devices.
-    ///
-    /// Cross-checks: all PDs share the same `pool_id`; `pd_seq` values are
-    /// dense & unique. Quorum repair (e.g., one PD lagging behind) is a
-    /// Phase 7 task — for now we enforce strict consistency and reject the
-    /// open if it fails.
-    pub fn open(devices: Vec<RawDevice>) -> ChunkletResult<Arc<Self>> {
-        Self::open_with_lock_group_overrides(devices, LockGroupOverrides::new())
-    }
-
-    /// [`Pool::open`] with per-LD lock-group-shift overrides. See
-    /// [`LockGroupOverrides`] for why this is an open-time parameter and not a
-    /// setter.
-    pub fn open_with_lock_group_overrides(
-        devices: Vec<RawDevice>,
-        lock_group_overrides: LockGroupOverrides,
-    ) -> ChunkletResult<Arc<Self>> {
-        validate_lock_group_overrides(&lock_group_overrides)?;
-        if devices.is_empty() {
-            return Err(ChunkletError::Config("open: no devices".into()));
-        }
-        // Claim the devices before reading their superblocks, so a second
-        // opener (or a still-running engine) is rejected instead of ending up
-        // with a duplicate in-memory pool that races on the on-disk manifest.
-        lock_devices_exclusive(&devices)?;
-
-        let mut opened: Vec<Arc<PhysicalDisk>> = Vec::with_capacity(devices.len());
-        for raw in devices {
-            opened.push(PhysicalDisk::open(raw)?);
-        }
-
-        let pool_id = majority_pool_id(&opened)?;
-        let mut pds = BTreeMap::new();
-        let mut seqs = BTreeSet::new();
-        let mut pd_seq_to_id = BTreeMap::new();
-        let mut declared_count: Option<u32> = None;
-        // Pick the LD/CPG view from the PD with the highest manifest_gen.
-        let mut best_view: Option<(u64, Vec<u8>, Vec<u8>)> = None;
-        let mut best_pd_list: Option<(u64, Vec<PoolPdEntry>)> = None;
-
-        for pd in opened {
-            if pd.pool_id() != pool_id {
-                return Err(ChunkletError::PoolMismatch(format!(
-                    "PD {} declares pool {}, expected {}",
-                    pd.pd_id(),
-                    pd.pool_id(),
-                    pool_id
-                )));
-            }
-            let info = pd.info();
-            let (body, _, gen) = pd.snapshot();
-            match declared_count {
-                None => {
-                    declared_count = Some(body.pool_pd_count);
-                }
-                Some(c) if c != body.pool_pd_count => {
-                    return Err(ChunkletError::PoolMismatch(format!(
-                        "PD {} reports pool_pd_count={}, expected {}",
-                        info.pd_id, body.pool_pd_count, c
-                    )));
-                }
-                _ => {}
-            }
-            if !seqs.insert(info.pd_seq_in_pool) {
-                return Err(ChunkletError::PoolMismatch(format!(
-                    "duplicate pd_seq {} on PD {}",
-                    info.pd_seq_in_pool, info.pd_id
-                )));
-            }
-            match &best_view {
-                Some((best_gen, _, _)) if *best_gen >= gen => {}
-                _ => {
-                    best_view = Some((gen, body.ld_list_bytes.clone(), body.cpg_list_bytes.clone()))
-                }
-            }
-            match &best_pd_list {
-                Some((best_gen, _)) if *best_gen >= gen => {}
-                _ => best_pd_list = Some((gen, body.pd_list.clone())),
-            }
-            pd_seq_to_id.insert(info.pd_seq_in_pool, info.pd_id);
-            pds.insert(info.pd_id, pd);
-        }
-
-        let actual_count = pds.len() as u32;
-        if let Some(declared) = declared_count {
-            if declared != actual_count {
-                return Err(ChunkletError::PoolMismatch(format!(
-                    "pool_pd_count={} but {} PDs opened",
-                    declared, actual_count
-                )));
-            }
-        }
-        let declared_pd_list = best_pd_list.map(|(_, list)| list).unwrap_or_default();
-        let pd_flags: BTreeMap<PdId, u32> = declared_pd_list
-            .iter()
-            .map(|entry| (entry.pd_id, entry.flags))
-            .collect();
-        for i in 0..actual_count {
-            if !pd_seq_to_id.contains_key(&i) {
-                return Err(ChunkletError::PoolMismatch(format!(
-                    "missing pd_seq {} (pool has {} PDs)",
-                    i, actual_count
-                )));
-            }
-        }
-
-        let (ld_list, cpg_list) = match best_view {
-            Some((_, ld_bytes, cpg_bytes)) => (
-                LdList::decode(&ld_bytes)?,
-                cpg::CpgList::decode(&cpg_bytes)?,
-            ),
-            None => (LdList::default(), cpg::CpgList::default()),
+        let state = PoolState {
+            pd_health: pds.keys().map(|id| (*id, PdHealth::Healthy)).collect(),
+            pds,
+            returned: BTreeSet::new(),
+            pd_seq_to_id,
+            pd_list,
+            draining: std::collections::BTreeSet::new(),
+            ld_list: LdList::default(),
+            ld_runtime: BTreeMap::new(),
+            next_ld: None,
+            cpg_list: cpg::CpgList::default(),
+            last_reconciliation_count: 0,
+            last_fsck_reclaimed: 0,
         };
-
-        let reconciled = forward_reconcile_bitmaps(&ld_list, &pds)?;
-        reclaim_orphan_migrating(&ld_list, &pds)?;
-        // Pool::open is strict (declared == actual ⇒ no missing PD): the
-        // in-memory ld_list is authoritative, so reverse-reconcile is SAFE here
-        // (never in open_with_missing — see fsck.rs authority note). Reclaims
-        // Used-but-unreferenced orphans (rebuilt-away members left on a returned
-        // disk, drop_ld half-commits).
-        let fsck_reclaimed: usize = fsck::reverse_reconcile_bitmaps(&ld_list, &pds)?
-            .values()
-            .map(|&n| n as usize)
-            .sum();
-
         let (suspect_tx, suspect_rx) = crossbeam_channel::unbounded();
-        Ok(Arc::new(Self {
+        // A fresh pool has no LDs yet; `create_ld` takes the per-level
+        // default. The overrides ride the OPEN that follows.
+        let overrides = LockGroupOverrides::new();
+        let faults = FaultReporter::new(suspect_tx);
+        Ok(Self::assemble(
+            pool_id, state, 0, faults, suspect_rx, overrides,
+        ))
+    }
+
+    fn assemble(
+        pool_id: PoolId,
+        state: PoolState,
+        min_view_gen: u64,
+        faults: FaultReporter,
+        suspect_rx: Receiver<SuspectMember>,
+        lock_group_overrides: LockGroupOverrides,
+    ) -> Arc<Self> {
+        let pool = Arc::new_cyclic(|me| Self {
             pool_id,
-            state: RwLock::new(PoolState {
-                pd_health: pds
-                    .keys()
-                    .map(|id| {
-                        let health = if pd_flags
-                            .get(id)
-                            .map(|flags| flags & crate::superblock::pool_pd_flags::FAILED != 0)
-                            .unwrap_or(false)
-                        {
-                            PdHealth::Failed
-                        } else {
-                            PdHealth::Healthy
-                        };
-                        (*id, health)
-                    })
-                    .collect(),
-                pds,
-                pd_seq_to_id,
-                pd_list: declared_pd_list,
-                draining: std::collections::BTreeSet::new(),
-                ld_runtime: build_ld_runtime(&ld_list, &suspect_tx, &lock_group_overrides),
-                ld_list,
-                cpg_list,
-                last_reconciliation_count: reconciled,
-                last_fsck_reclaimed: fsck_reclaimed,
-            }),
+            state: RwLock::new(state),
             manifest_lock: Mutex::new(()),
-            suspect_tx,
+            me: me.clone(),
+            min_view_gen: AtomicU64::new(min_view_gen),
+            faults,
             suspect_rx,
             lock_group_overrides,
-        }))
-    }
-
-    /// Open an existing pool but tolerate missing PDs.
-    ///
-    /// Useful for degraded operation: pass in only the live device paths;
-    /// the pool will reconstruct the view via the manifests on those PDs
-    /// and mark the absent PDs as `Failed`. Reads to LD members on Failed
-    /// PDs are routed through the LD's reconstruct path (Mirror copies,
-    /// Raid5/6 parity); writes to those positions error until
-    /// `Pool::rebuild_ld` swaps the member onto a spare.
-    ///
-    /// At least one device must be provided. The pool_id is taken from the
-    /// majority of opened PDs; if the opened set is too small to form a
-    /// majority of the declared pool_pd_count, this returns
-    /// `PoolMismatch` (no quorum).
-    pub fn open_with_missing(devices: Vec<RawDevice>) -> ChunkletResult<Arc<Self>> {
-        Self::open_with_missing_and_lock_group_overrides(devices, LockGroupOverrides::new())
-    }
-
-    /// [`Pool::open_with_missing`] with per-LD lock-group-shift overrides. See
-    /// [`LockGroupOverrides`].
-    pub fn open_with_missing_and_lock_group_overrides(
-        devices: Vec<RawDevice>,
-        lock_group_overrides: LockGroupOverrides,
-    ) -> ChunkletResult<Arc<Self>> {
-        validate_lock_group_overrides(&lock_group_overrides)?;
-        if devices.is_empty() {
-            return Err(ChunkletError::Config(
-                "open_with_missing: no devices".into(),
-            ));
-        }
-        // Same cross-process guard as `open`: degraded opens still take
-        // exclusive ownership of the PDs they can reach.
-        lock_devices_exclusive(&devices)?;
-
-        let mut opened: Vec<Arc<PhysicalDisk>> = Vec::with_capacity(devices.len());
-        for raw in devices {
-            opened.push(PhysicalDisk::open(raw)?);
-        }
-
-        let pool_id = majority_pool_id(&opened)?;
-        let mut pds = BTreeMap::new();
-        let mut declared_count: Option<u32> = None;
-        let mut declared_pd_list: Option<Vec<PoolPdEntry>> = None;
-        let mut declared_pd_list_gen: u64 = 0;
-        let mut best_view: Option<(u64, Vec<u8>, Vec<u8>)> = None;
-        let mut best_view_gen: u64 = 0;
-
-        for pd in opened {
-            if pd.pool_id() != pool_id {
-                return Err(ChunkletError::PoolMismatch(format!(
-                    "PD {} declares pool {}, expected {}",
-                    pd.pd_id(),
-                    pd.pool_id(),
-                    pool_id
-                )));
-            }
-            let info = pd.info();
-            let (body, _, gen) = pd.snapshot();
-            match declared_count {
-                None => {
-                    declared_count = Some(body.pool_pd_count);
-                }
-                Some(c) if c != body.pool_pd_count => {
-                    return Err(ChunkletError::PoolMismatch(format!(
-                        "PD {} reports pool_pd_count={}, expected {}",
-                        info.pd_id, body.pool_pd_count, c
-                    )));
-                }
-                _ => {}
-            }
-            if best_view.is_none() || gen > best_view_gen {
-                best_view = Some((gen, body.ld_list_bytes.clone(), body.cpg_list_bytes.clone()));
-                best_view_gen = gen;
-            }
-            if declared_pd_list.is_none() || gen > declared_pd_list_gen {
-                declared_pd_list = Some(body.pd_list.clone());
-                declared_pd_list_gen = gen;
-            }
-            pds.insert(info.pd_id, pd);
-        }
-
-        let declared_count = declared_count.expect("at least one PD opened");
-        let declared_pd_list = declared_pd_list.expect("at least one PD opened");
-
-        // Quorum for pool_id: opened set must be at least majority of declared.
-        let need_quorum = (declared_count as usize) / 2 + 1;
-        if pds.len() < need_quorum {
-            return Err(ChunkletError::PoolMismatch(format!(
-                "open_with_missing: opened {} of {} PDs, need {} for quorum",
-                pds.len(),
-                declared_count,
-                need_quorum
-            )));
-        }
-
-        let mut pd_seq_to_id = BTreeMap::new();
-        let mut pd_health = BTreeMap::new();
-        // Walk the declared pd_list. Live PDs go to Healthy unless the
-        // manifest says they were administratively failed; missing entries
-        // are Failed.
-        for entry in &declared_pd_list {
-            pd_seq_to_id.insert(entry.pd_seq, entry.pd_id);
-            if !pds.contains_key(&entry.pd_id)
-                || entry.flags & crate::superblock::pool_pd_flags::FAILED != 0
-            {
-                pd_health.insert(entry.pd_id, PdHealth::Failed);
-            } else {
-                pd_health.insert(entry.pd_id, PdHealth::Healthy);
-            }
-        }
-
-        let (ld_list, cpg_list) = match best_view {
-            Some((_, ld_bytes, cpg_bytes)) => (
-                LdList::decode(&ld_bytes)?,
-                cpg::CpgList::decode(&cpg_bytes)?,
-            ),
-            None => (LdList::default(), cpg::CpgList::default()),
-        };
-
-        let reconciled = forward_reconcile_bitmaps(&ld_list, &pds)?;
-        reclaim_orphan_migrating(&ld_list, &pds)?;
-        // NO reverse-reconcile here: open_with_missing may run with a missing
-        // PD, so the in-memory ld_list is not guaranteed authoritative and a
-        // Used-but-locally-unreferenced chunklet could still be referenced by an
-        // absent higher-gen descriptor. Freeing it would be data loss.
-        let fsck_reclaimed: usize = 0;
-
-        let (suspect_tx, suspect_rx) = crossbeam_channel::unbounded();
-        Ok(Arc::new(Self {
-            pool_id,
-            state: RwLock::new(PoolState {
-                pds,
-                pd_seq_to_id,
-                pd_list: declared_pd_list,
-                pd_health,
-                draining: std::collections::BTreeSet::new(),
-                ld_runtime: build_ld_runtime(&ld_list, &suspect_tx, &lock_group_overrides),
-                ld_list,
-                cpg_list,
-                last_reconciliation_count: reconciled,
-                last_fsck_reclaimed: fsck_reclaimed,
-            }),
-            manifest_lock: Mutex::new(()),
-            suspect_tx,
-            suspect_rx,
-            lock_group_overrides,
-        }))
+        });
+        pool.faults.attach(pool.me.clone());
+        pool
     }
 
     /// Receiver for inline-degrade fast-isolation events. An LD write that rode
@@ -818,8 +545,7 @@ impl Pool {
         Some(runtime.unlocked_reads.swap(unlocked, Ordering::Relaxed))
     }
 
-    /// Public read accessor for PD health. Phase 5 only ever returns
-    /// `Healthy` or `Failed` — the latter only set by `open_with_missing`.
+    /// `Failed` for a PD that is marked so, or that was not there at the open.
     pub fn pd_health(&self, id: PdId) -> Option<PdHealth> {
         self.state.read().pd_health.get(&id).copied()
     }
@@ -844,8 +570,15 @@ impl Pool {
         self.state.read().failed_pds().into_iter().collect()
     }
 
+    /// Failed PDs that were away when the pool marked them, and were back at the
+    /// last open. They hold old data and an old copy of the pool's lists;
+    /// [`Pool::reintegrate_wipe`] makes them usable again.
+    pub fn returned_pds(&self) -> Vec<PdId> {
+        self.state.read().returned.iter().copied().collect()
+    }
+
     /// Add a new blank PD to the pool. Initializes the PD with the current
-    /// pool view, then bumps every existing PD's manifest to include the new
+    /// pool view, then changes the existing PDs' lists to include the new
     /// entry. Works on a degraded pool: missing and failed PDs keep their entry,
     /// and the new PD takes a seq none of them uses.
     pub fn admit(&self, raw: RawDevice, cfg: PoolConfig) -> ChunkletResult<PdId> {
@@ -855,87 +588,26 @@ impl Pool {
         lock_devices_exclusive(std::slice::from_ref(&raw))?;
 
         let new_pd_id = PdId::new_v4();
-        let (mut new_pd_list, failed) = {
-            let s = self.state.read();
-            (s.pd_list.clone(), s.failed_pds())
-        };
-        let new_pd_seq = new_pd_list
-            .iter()
-            .map(|e| e.pd_seq + 1)
-            .max()
-            .unwrap_or(0);
-        new_pd_list.push(PoolPdEntry {
+        let mut view = self.current_view()?;
+        let new_pd_seq = view.pd_list.iter().map(|e| e.pd_seq + 1).max().unwrap_or(0);
+        view.pd_list.push(PoolPdEntry {
             pd_id: new_pd_id,
             pd_seq: new_pd_seq,
             flags: 0,
         });
 
-        let (current_ld_bytes, current_cpg_bytes) = {
-            let s = self.state.read();
-            (s.ld_list.encode()?, s.cpg_list.encode()?)
-        };
-
-        let new_pd = PhysicalDisk::init(
-            raw,
-            self.pool_id,
-            new_pd_id,
-            new_pd_seq,
-            new_pd_list.len() as u32,
-            new_pd_list.clone(),
-            cfg.spare_pct,
-            current_ld_bytes,
-            current_cpg_bytes,
-        )?;
+        let new_pd = self.commit_new_pd(raw, new_pd_id, &view, cfg.spare_pct)?;
         // Inherit the backend from any existing PD so the new member
         // matches the rest of the pool's IO discipline.
         if let Some(existing_pd) = self.state.read().pds.values().next() {
             new_pd.set_backend(existing_pd.backend());
         }
 
-        self.commit_pd_list(&new_pd_list, &failed)?;
-
         let mut s = self.state.write();
         s.pds.insert(new_pd_id, new_pd);
-        s.set_pd_list(new_pd_list);
+        s.set_pd_list(view.pd_list);
         s.pd_health.insert(new_pd_id, PdHealth::Healthy);
         Ok(new_pd_id)
-    }
-
-    /// Write `list` (with the count and the PD's own seq that follow from it) to
-    /// every attached PD in it. The caller holds `manifest_lock` and publishes
-    /// the list in `PoolState` afterwards.
-    ///
-    /// On the PDs in `best_effort` — the failed ones, which may be dead disks
-    /// still attached — an error is only logged: giving up there would leave the
-    /// healthy PDs with two different lists, and no open accepts two PD counts.
-    pub(crate) fn commit_pd_list(
-        &self,
-        list: &[PoolPdEntry],
-        best_effort: &BTreeSet<PdId>,
-    ) -> ChunkletResult<()> {
-        let pds = self.state.read().pds.clone();
-        for (pd_id, pd) in &pds {
-            let Some(entry) = list.iter().find(|e| e.pd_id == *pd_id) else {
-                continue;
-            };
-            let res = pd.commit_manifest(|body, _bitmap| {
-                body.pd_list = list.to_vec();
-                body.pool_pd_count = list.len() as u32;
-                body.pd_seq_in_pool = entry.pd_seq;
-                Ok(())
-            });
-            if let Err(e) = res {
-                if !best_effort.contains(pd_id) {
-                    return Err(e);
-                }
-                tracing::warn!(
-                    "pd_list commit to failed PD {} did not land ({}); the healthy PDs carry it",
-                    pd_id,
-                    e
-                );
-            }
-        }
-        Ok(())
     }
 
     pub fn id(&self) -> PoolId {
@@ -1048,6 +720,16 @@ impl Pool {
         self.state.read().pds.get(&id).cloned()
     }
 
+    /// The PD whose device `raw` is, if the pool has it open. A disk that was
+    /// pulled and plugged in again is a new device.
+    pub fn attached_pd(&self, raw: &RawDevice) -> Option<PdId> {
+        let s = self.state.read();
+        s.pds
+            .iter()
+            .find(|(_, pd)| pd.is_on(raw))
+            .map(|(pd_id, _)| *pd_id)
+    }
+
     pub fn pd_by_seq(&self, seq: u32) -> Option<Arc<PhysicalDisk>> {
         let s = self.state.read();
         s.pd_seq_to_id
@@ -1058,8 +740,7 @@ impl Pool {
 
     /// Number of bitmap entries forward-reconciliation fixed during the last
     /// `Pool::open` / `Pool::open_with_missing` call. 0 on a clean open;
-    /// non-zero indicates a prior cross-PD `commit_manifest` loop didn't
-    /// fully land. Mainly for tests + diagnostics.
+    /// non-zero indicates that a change of the LD list didn't fully land. Mainly for tests + diagnostics.
     pub fn last_reconciliation_count(&self) -> usize {
         self.state.read().last_reconciliation_count
     }
@@ -1072,6 +753,8 @@ impl Pool {
     /// Used by scrub when it identifies a divergent / corrupt copy, and by
     /// admin tooling when a chunklet is known-bad outside the scrub path.
     /// Out-of-range `chunklet_index` returns `Invariant`.
+    ///
+    /// The mark is about the data: it ends when the LD gives the chunklet up.
     pub fn mark_chunklet_bad(&self, pd_id: PdId, chunklet_index: u32) -> ChunkletResult<()> {
         let _commit = self.manifest_lock.lock();
         let (pd, affected) = {
@@ -1104,7 +787,7 @@ impl Pool {
             .iter()
             .map(|(_, runtime)| runtime.io_lock.write())
             .collect::<Vec<_>>();
-        pd.commit_manifest(move |_body, bitmap| {
+        self.commit_on_pd(&pd, move |_body, bitmap| {
             bitmap.set(chunklet_index, crate::types::ChunkletState::Bad)
         })?;
         for (_, runtime) in &affected {
@@ -1135,7 +818,7 @@ pub(crate) fn collect_free_indices_per_pd(
             .find(|entry| entry.pd_id == *pd_id)
             .map(|entry| entry.flags & pool_pd_flags::DRAINED != 0)
             .unwrap_or(false);
-        if is_drained {
+        if is_drained || pd.is_out_of_date() {
             continue;
         }
         let mut indices = Vec::new();
@@ -1151,36 +834,13 @@ pub(crate) fn collect_free_indices_per_pd(
     Ok(out)
 }
 
-/// Simple-majority vote for pool_id across the opened PDs. Threshold is
-/// `floor(N/2) + 1` of the SET WE OPENED (not of the declared pool size —
-/// that quorum is enforced separately by `Pool::open_with_missing` against
-/// `body.pool_pd_count`). For `Pool::open` the opened set must equal the
-/// declared count anyway, so the two checks coincide.
-///
-/// Returns `PoolMismatch` if no pool_id reaches the threshold (e.g.
-/// devices from two different pools accidentally mixed).
-fn majority_pool_id(pds: &[Arc<PhysicalDisk>]) -> ChunkletResult<PoolId> {
-    let mut counts: BTreeMap<PoolId, usize> = BTreeMap::new();
-    for pd in pds {
-        *counts.entry(pd.pool_id()).or_insert(0) += 1;
-    }
-    let need = pds.len() / 2 + 1;
-    counts
-        .into_iter()
-        .find(|(_, count)| *count >= need)
-        .map(|(id, _)| id)
-        .ok_or_else(|| ChunkletError::PoolMismatch("no pool_id majority".into()))
-}
-
 /// Forward bitmap reconciliation: walk every loaded LD descriptor and ensure
 /// the chunklet referenced by each member is marked `Used` on its owning PD.
 ///
-/// Cross-PD `commit_manifest` loops in `create_ld` / `commit_rebuild` /
-/// `drop_ld` / etc. are not atomic. If best-view at open time picks a higher-
-/// gen PD that records a new descriptor while a sibling PD lagged behind on
-/// its bitmap update, the result is "descriptor says chunklet X is mine"
-/// but bitmap says Free. Untouched, the allocator could later hand X out
-/// to a different LD → double-allocation.
+/// A change of the LD list is not atomic across PDs. If a crash leaves a PD
+/// without its bitmap update while the open takes the new list, the result is
+/// "descriptor says chunklet X is mine" but bitmap says Free. Untouched, the
+/// allocator could later hand X out to a different LD → double-allocation.
 ///
 /// Only `Free` → `Used` is auto-corrected. `Bad` / `Spare` / `Migrating`
 /// states are deliberate signals (scrub flagged corruption, spare pool
@@ -1200,7 +860,7 @@ fn forward_reconcile_bitmaps(
         for member in &ld.members {
             let pd = match pds.get(&member.pd) {
                 Some(pd) => pd,
-                None => continue, // member's PD missing — Phase-7 quorum repair territory
+                None => continue, // member's PD missing
             };
             let state = match pd.chunklet_state(member.chunklet_index) {
                 Ok(s) => s,
@@ -1269,7 +929,7 @@ fn forward_reconcile_bitmaps(
 /// `forward_reconcile_bitmaps` (Migrating->Used); this only touches orphans.
 ///
 /// Returns the number of chunklets reclaimed. Called after
-/// `forward_reconcile_bitmaps` in both `Pool::open` and `open_with_missing`.
+/// `forward_reconcile_bitmaps` by every open.
 fn reclaim_orphan_migrating(
     ld_list: &LdList,
     pds: &BTreeMap<PdId, Arc<PhysicalDisk>>,
@@ -1792,11 +1452,7 @@ mod tests {
             let pd = pool.pd(info.pd_id).unwrap();
             let (body, _, gen) = pd.snapshot();
             assert_eq!(body.pool_pd_count, 3);
-            if info.pd_seq_in_pool < 2 {
-                assert_eq!(gen, 2);
-            } else {
-                assert_eq!(gen, 1);
-            }
+            assert_eq!(gen, 2, "one change, one generation");
         }
 
         drop(pool);

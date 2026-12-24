@@ -253,6 +253,16 @@ impl LdRaid6 {
         // one globally-sorted batch (matches `write_key`'s bucket order).
         let guards = self.stripe_locks.write_keys(&stripe_keys);
         let locked_at = wp::record_since(&wp::R6_LOCK_NS, planned_at);
+        if self.faults.is_any_torn(&stripe_keys) {
+            // The serial path knows how to write those. It takes the locks itself.
+            wp::add(&wp::R6_BATCH_SERIAL_BAILS, 1);
+            drop(guards);
+            for (offset, buf) in ops {
+                self.write_at(*offset, buf)?;
+            }
+            wp::record_since(&wp::R6_TOTAL_NS, call_started);
+            return Ok(());
+        }
 
         // Phase 1: one batched read submit for every segment's RMW reads.
         let mut reads: Vec<StripRead> = Vec::new();
@@ -283,9 +293,7 @@ impl LdRaid6 {
         }
 
         // Phases 2+3. Every segment here is HEALTHY (degraded sets bailed to the
-        // serial `write_at` above), so each is its own redundancy group with a
-        // budget of 2 runtime member failures.
-        let max_fail = vec![2u32; segs.len()];
+        // serial `write_at` above), so each is its own redundancy group.
         let results = if self.pipeline_eligible(&segs) {
             // Interleaved: compute one segment's P/Q, hand its strips to the
             // backend, and only then compute the next. The two-phase form below
@@ -305,12 +313,14 @@ impl LdRaid6 {
             results
         };
 
-        // Absorption only reads the PD identity of FAILING ops, so rebuild the
-        // op list lazily: the all-Ok path is the overwhelming majority and would
-        // otherwise pay `ops` Arc clones for nothing. Rebuilding is exact
+        // Absorption only looks at ops that failed or went to an out-of-date PD,
+        // so rebuild the op list lazily: the all-Ok path is the overwhelming
+        // majority and would otherwise pay `ops` Arc clones for nothing. Rebuilding is exact
         // because `r6_collect_writes` is the same producer the submit used, in
         // the same segment order.
-        if results.iter().any(|result| result.is_err()) {
+        if results.iter().any(|result| result.is_err())
+            || segs.iter().any(|seg| self.has_out_of_date_member(seg.set_idx))
+        {
             let mut writes: Vec<StripWrite> = Vec::new();
             let mut group_of: Vec<u32> = Vec::new();
             for (gi, seg) in segs.iter().enumerate() {
@@ -318,8 +328,8 @@ impl LdRaid6 {
                 // Tag every op this seg just appended with the seg's group index.
                 group_of.resize(writes.len(), gi as u32);
             }
-            let suspects = absorb_degraded(&writes, &results, &group_of, &max_fail)?;
-            self.report_suspects(suspects);
+            let result = self.absorb(&writes, &results, &group_of, |g| segs[g as usize].set_idx);
+            self.faults.note_parity(&stripe_keys, result)?;
         }
         let total = wp::record_since(&wp::R6_TOTAL_NS, call_started);
         wp::record_max(
@@ -327,6 +337,12 @@ impl LdRaid6 {
             total.saturating_duration_since(call_started).as_nanos() as u64,
         );
         Ok(())
+    }
+
+    fn has_out_of_date_member(&self, set_idx: usize) -> bool {
+        let n = self.desc.set_size as usize;
+        let mut set = self.members.iter().zip(&self.desc.members).skip(set_idx * n).take(n);
+        set.any(|(pd, m)| pd.as_ref().is_some_and(|pd| !pd.is_up_to_date(m.chunklet_index)))
     }
 
     /// Whether this batch may take the pipelined writer. Requires the knob and a

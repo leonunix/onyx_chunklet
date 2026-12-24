@@ -75,7 +75,8 @@ LD 暴露给上层的形状 = **线性虚拟设备**（`read_at` / `write_at` / 
 ### 锁序
 
 - **PD IO 锁**：`PhysicalDisk` 内部不持锁，O_DIRECT pread/pwrite 由 OS 内核同步。多线程并发安全。
-- **Pool manifest 锁**：`Pool::manifest_lock: Mutex<()>`。修改任意 PD superblock / 跨 PD allocator state 必须持有。读路径（`pool.find_chunklet(...)`）走 `RwLock<PoolState>::read()`，不需要 manifest lock。
+- **Pool manifest 锁**：`Pool::manifest_lock: Mutex<()>`。修改任意 PD superblock / 跨 PD allocator state 必须持有。
+  顺序是 `manifest_lock` → LD 的 `io_lock`；写路径登记漏写前必须先放掉 `io_lock`。读路径（`pool.find_chunklet(...)`）走 `RwLock<PoolState>::read()`，不需要 manifest lock。
 - **LD lifecycle 锁**：每个 LD 一个 `RwLock<LdState>`。**写出 stripe 时只持 `read()`**（多 stripe 可并发），**rebuild / drain / 删除 LD 持 `write()`**。
 - **Allocator 锁**：`Allocator::inner: Mutex<AllocatorInner>`。粒度全局——分配是低频路径，加锁可接受。绝不在持 allocator lock 时做 IO。
 - **跨 PD 取锁**：必须按 `PdId` 升序，避免和 rebuild worker 死锁。
@@ -102,7 +103,57 @@ offset 1 MiB       : 第一个 chunklet 起始
 5. 下次写从新的 inactive 开始，确保任何时刻**至少一个完整副本**可读
 
 恢复时四份 superblock（head A/B + tail A/B）各自校 CRC，挑出最高 gen 的有效 body
-做权威。Pool::scan() 跨 PD 收集后多数派裁决（按 `pool_id` 一致 + `manifest_gen` 最高）。
+作为这块 PD 的内容。跨 PD 用哪一份见下一节。
+
+### 池级列表与漏写登记（盘离开又回来时靠它不丢数据）
+
+每块 PD 都存一份池级列表（pd_list / ld_list / cpg_list）。规则全在 `src/pool/view.rs`：
+
+- **改列表只能走 `Pool::commit_view`**：整份写到所有在册 PD，至少 `n - n/2` 块落盘才算数，
+  不够就在所有 PD 上重写旧列表（gen 更高，压过那块写失败、但可能已落盘的 PD）。
+  `PhysicalDisk::commit_manifest` 只准改这块 PD 自己的 bitmap / spare_pct。
+- **新盘先拿到新列表，再告诉其他 PD**（`Pool::commit_new_pd`），gen 与这次变更相同，并计入法定数。
+  擦盘后、通知其他 PD 前崩溃，打开时会接着做完（`is_before_replacement`）。
+- **打开时选哪份**：先看有没有一份被读多数（`n/2 + 1`）持有，没有才取 gen 最高的。
+  单盘 gen 不能直接比：旧池的 gen 是各盘自己数的，离开过的盘可能更高。
+- **有 PD 缺席时**，下一次改列表的 gen 直接跳过 2^32，保证压过缺席盘上的任何 gen。
+- 提交失败只有真正的 IO 错误（`ChunkletError::is_device_fault`）才算到盘头上。
+
+漏写（一次写跳过了某块 PD：缺席、已判坏、或当场写失败，靠冗余完成）：
+
+- **立刻作废**：在放掉这次写的 stripe lock 之前置 `PhysicalDisk::set_out_of_date`。之后读它等同读坏盘
+  （走重建），写它不算有效副本（`FaultReporter::absorb`），也不再往上面分配。盘重新响应也一样。
+- **作废前先看全池**：作废整块盘只在每个 set（不只是正在写的这个）没有它也凑得齐数据时才做
+  （`Pool::can_lose`）。否则盘继续用，只作废漏写的那个 chunklet（`set_chunklet_out_of_date`），
+  别的数据可能只剩它这一份。**不能**改成"报错但不作废"：条带已经写了一半，下一次增量写会把错的校验
+  算成对的。锁序是 stripe lock → `faults.unrecorded` → `PoolState`，持有 `PoolState` 时不准拿
+  `unrecorded`。自动隔离走 `Pool::isolate_pd`，规则相同；`mark_pd_failed` 不检查，留给不再响应的盘
+  和人工操作。
+- **先登记再确认**：整盘作废的，在其他 PD 上记 `FAILED | MISSED_WRITES`
+  （`Pool::record_missed_writes`）；单个 chunklet 作废的，在它自己的盘上标 `Bad`
+  （`Pool::record_missed_members`），之后由 rebuild 换掉。登记成功才能向上层返回成功；盘头也写不进去时
+  这个 LD 的写全部报错，直到它写得进去、这个 chunklet 被重建换掉、或整盘可以作废。只读的降级打开不登记，
+  盘回来照常可用。
+- **"没有好数据"只有一个判据**：`PhysicalDisk::has_good_data`（没漏写且没标 `Bad`），成员级是
+  `Pool::is_lost`。rebuild 换掉谁、rebalance 能搬谁、watchdog 要不要起重建都用它，不要另写。
+- **chunklet 不准和列表在同一次提交里释放**（`commit_view` 已经分成两次：先列表 + 占用，落盘后才释放）。
+  中途崩溃、或变更失败后收回时又坏一块盘，旧列表都会继续有效，它指着的成员却已经是 Free：会被重复分配；
+  本来标了 `Bad` 的，打开时会补成 Used，旧数据变成好的。
+- **只改一块在用 PD 的 bitmap 走 `Pool::commit_on_pd`**，不要直接调 `commit_manifest`：漏过一次列表变更的
+  PD（`is_behind`）不接受自己的提交，要先补写列表。
+- **写失败过的 PD**（`is_unreliable`，重开池清零）只在没有别处可放时才当重建目标，否则重建每次都败在它上面。
+- 登记要拿 `manifest_lock`，所以**长操作不准整段持有它**（scrub / rebuild / rebalance 都是分批）。
+- 带 `MISSED_WRITES` 的 PD 不能 `clear_pd_failed`，只能重建后 `reintegrate_wipe`。
+- **写失败超过冗余**（返回错误，成员不作废）的 RAID5/6 条带记入 `FaultReporter::note_parity`：校验不可信，
+  整条重算成功之前不准走增量写（PDW/RMW）。只在内存里，重启后就是普通的 write hole。
+- 重建 / 搬迁每批都要查 `out_of_date_pd`，中途漏写的 PD 不能当数据来源；提交前再查一次目标盘。
+- **drain 直接拷贝成员自己的数据**（`ShadowTarget::copy_source`），读不出来才用校验重算：write hole 之后
+  校验可能对不上，重算会毁掉好数据。提交前源 chunklet 必须仍然 `has_good_data`。
+- **scrub 标 `Bad` 前先看这个 set 还缺不缺得起**（`commit_bad_marks`，每扫完一个 set 就标，和写路径一样在
+  `faults.unrecorded` 下决定）。缺不起就只告警，带错的那份留着用；标记写不进盘头就撤销，不能让 LD 停写。
+- **已知限制**：条带写失败、没有重写、之后又坏一块盘，这时降级读和重建会从不可信的校验算出错数据，不报错
+  （标准 write hole；报错会让重建永远做不完）。drain 时一个 set 读失败超过 `MAX_FAILED_COPIES` 次、
+  其余改为重算，也一样。靠上层 CRC 发现。
 
 ### Chunklet bitmap 写入
 
@@ -115,12 +166,15 @@ offset 1 MiB       : 第一个 chunklet 起始
 
 ```
 Pool::open(devices) -> {
-  1. 并发打开所有 device 的 PD
-  2. 并发读每盘 4 份 superblock，CRC 过滤
-  3. 多数派裁决 pool_id (要求 >= ceil(N/2) + 1 一致)
-  4. 跨 PD 收集所有 LD descriptor + chunklet 占用
-  5. 检查每个 LD 的 set 内 chunklet 是否齐全 (degraded LD 标记 needs_rebuild)
-  6. 重建内存 allocator state (free_per_pd, spare_per_pd)
+  1. 对所有 device 加 flock，再读每盘 4 份 superblock，CRC 过滤（降级打开时读不出来的盘按缺席算）
+  2. 多数派裁决 pool_id；混入别的池的盘直接报错
+  3. view::newest 选出当前列表；不在列表里的盘（已退役）放开不用
+  4. 列表落后的 PD：已判坏的原样留着（returned_pds，等 reintegrate_wipe），其余补写当前列表
+  5. bitmap 对账，逐盘做，写不进去的分两种：
+     - 列表说在用、bitmap 没标的补不上（会被重复分配）：已判坏的跳过；健康的，正常打开报错，降级打开算故障，
+       但若有数据只剩它一份好的就拒绝打开
+     - 没人用的 chunklet（`Used` 或 `Bad`）释放不掉（只在全员到齐时做）：只告警
+  6. 缺席 / 已判坏但没登记漏写的 PD 记入 unrecorded，等第一次写时落盘
   7. 返回 Pool 句柄；上层可枚举 LD / 创建新 LD
 }
 ```

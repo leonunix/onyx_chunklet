@@ -74,7 +74,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::error::{ChunkletError, ChunkletResult};
-use crate::ld::degrade::{absorb_degraded, is_runtime_read_fault, SuspectMember};
+use crate::ld::degrade::{
+    is_runtime_read_fault, FaultReporter, SuspectMember,
+};
 use crate::ld::descriptor::LdDescriptor;
 use crate::ld::gf256::xor_into;
 use crate::ld::{
@@ -86,7 +88,6 @@ use crate::pool::{new_rebuild_cell, PdHealth, RebuildCell};
 use crate::types::{
     LdId, LdRole, PdId, RaidLevel, BLOCK_SIZE, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE,
 };
-use crossbeam_channel::Sender;
 
 mod batched;
 mod reconstruct;
@@ -109,10 +110,9 @@ pub struct LdRaid5 {
     stripe_locks: Arc<StripeLockTable>,
     /// Online-rebuild plan cell (shared via `attach_shared`; default empty).
     rebuild: RebuildCell,
-    /// Fast-isolation channel (shared via `attach_shared`; `None` for a bare
-    /// handle). An inline-degraded write (F ≤ 1 failed) reports the failed
-    /// member here for fast isolation + rebuild.
-    suspect_tx: Option<Sender<SuspectMember>>,
+    /// Where an IO that rode through on redundancy reports the failed member
+    /// (shared via `attach_shared`; the default tells nobody).
+    faults: FaultReporter,
 }
 
 impl LdRaid5 {
@@ -198,7 +198,7 @@ impl LdRaid5 {
             full_stripe_bytes,
             stripe_locks: Arc::new(StripeLockTable::new()),
             rebuild: new_rebuild_cell(),
-            suspect_tx: None,
+            faults: FaultReporter::default(),
         })
     }
 
@@ -212,39 +212,40 @@ impl LdRaid5 {
         &mut self,
         stripe_locks: Arc<StripeLockTable>,
         rebuild: RebuildCell,
-        suspect_tx: Sender<SuspectMember>,
+        faults: FaultReporter,
     ) {
         self.stripe_locks = stripe_locks;
         self.rebuild = rebuild;
-        self.suspect_tx = Some(suspect_tx);
-    }
-
-    /// Best-effort report of members that failed a write but were absorbed by
-    /// surviving parity/data (see `LdRaid6::report_suspects`).
-    fn report_suspects(&self, suspects: Vec<SuspectMember>) {
-        if let Some(tx) = &self.suspect_tx {
-            for s in suspects {
-                let _ = tx.try_send(s);
-            }
-        }
+        self.faults = faults;
     }
 
     /// Submit ONE set's strip writes with inline-degrade (see
-    /// `LdRaid6::submit_set_absorb`). `max_fail = 1 − open_time_failures` for R5.
-    fn submit_set_absorb(&self, ops: Vec<StripWrite<'_>>, max_fail: u32) -> ChunkletResult<()> {
+    /// `LdRaid6::submit_set_absorb`).
+    fn submit_set_absorb(&self, ops: Vec<StripWrite<'_>>, set_idx: usize) -> ChunkletResult<()> {
         let results = submit_strip_writes_detailed(&ops);
         let group_of = vec![0u32; ops.len()];
-        let suspects = absorb_degraded(&ops, &results, &group_of, &[max_fail])?;
-        self.report_suspects(suspects);
-        Ok(())
+        let stripe = self.stripe_key(set_idx, ops[0].in_chunklet_off);
+        let result = self.absorb(&ops, &results, &group_of, |_| set_idx);
+        self.faults.note_parity(&[stripe], result)
+    }
+
+    fn absorb(
+        &self,
+        ops: &[StripWrite<'_>],
+        results: &[ChunkletResult<()>],
+        group_of: &[u32],
+        set_of: impl Fn(u32) -> usize,
+    ) -> ChunkletResult<()> {
+        self.faults
+            .absorb(&self.desc, &self.members, ops, results, group_of, set_of)
     }
 
     /// Report a member that faulted on the READ side (dead-but-not-yet-isolated),
     /// so a fault surfaced only by reads still triggers fast isolation. Best
-    /// effort; a missing channel is ignored.
+    /// effort.
     fn report_read_suspect(&self, member_idx: usize) {
         if let Some(pd) = self.members[member_idx].as_ref() {
-            self.report_suspects(vec![SuspectMember {
+            self.faults.report(vec![SuspectMember {
                 pd_id: pd.pd_id(),
                 chunklet_index: self.desc.members[member_idx].chunklet_index,
             }]);

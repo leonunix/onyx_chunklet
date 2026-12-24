@@ -67,11 +67,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crossbeam_channel::Sender;
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::scratch::{recycle_vec, submit_scratch_enabled};
-use crate::ld::degrade::{absorb_degraded, is_runtime_read_fault, SuspectMember};
+use crate::ld::degrade::{
+    is_runtime_read_fault, FaultReporter, SuspectMember,
+};
 use crate::ld::descriptor::LdDescriptor;
 use crate::ld::gf256;
 use crate::ld::parity;
@@ -154,10 +155,9 @@ pub struct LdRaid6 {
     /// Foreground writes consult it to write-forward reconstructed strips to
     /// the shadow spare for stripes below the set cursor.
     rebuild: RebuildCell,
-    /// Fast-isolation channel (shared via `attach_shared`; `None` for a bare
-    /// handle). An inline-degraded write (F ≤ 2 members failed at runtime) sends
-    /// the failed member(s) here so onyx isolates + rebuilds them fast.
-    suspect_tx: Option<Sender<SuspectMember>>,
+    /// Where an IO that rode through on redundancy reports the failed members
+    /// (shared via `attach_shared`; the default tells nobody).
+    faults: FaultReporter,
 }
 
 impl LdRaid6 {
@@ -249,7 +249,7 @@ impl LdRaid6 {
             full_stripe_bytes,
             stripe_locks: Arc::new(StripeLockTable::new()),
             rebuild: new_rebuild_cell(),
-            suspect_tx: None,
+            faults: FaultReporter::default(),
         })
     }
 
@@ -266,36 +266,21 @@ impl LdRaid6 {
         &mut self,
         stripe_locks: Arc<StripeLockTable>,
         rebuild: RebuildCell,
-        suspect_tx: Sender<SuspectMember>,
+        faults: FaultReporter,
     ) {
         self.stripe_locks = stripe_locks;
         self.rebuild = rebuild;
-        self.suspect_tx = Some(suspect_tx);
+        self.faults = faults;
     }
 
-    /// Best-effort report of members that failed a write but were absorbed by
-    /// surviving parity/data, so onyx's reactor isolates them fast. Ignored when
-    /// no channel is attached (bare handle) or the reactor is gone.
-    fn report_suspects(&self, suspects: Vec<SuspectMember>) {
-        if let Some(tx) = &self.suspect_tx {
-            for s in suspects {
-                let _ = tx.try_send(s);
-            }
-        }
-    }
-
-    /// Reconstruct a data range whose member faulted at RUNTIME while the LD
-    /// still believes it healthy (dead-but-not-yet-isolated). Treats that
-    /// position as failed IN ADDITION to any open-failed data positions (the
-    /// "effective failed set"), and dispatches to the P/Q reconstruct that fits
-    /// it — within R6's budget of 2. Unlike `reconstruct_unmodified_data`, which
-    /// derives its failed set from `failed_data_positions()` (is_none only) and
-    /// would wrongly re-read the still-`is_some` faulting member, this builds the
-    /// effective set explicitly. Errors (never returns wrong data) when the
-    /// effective set exceeds budget or a survivor read also faults. `out.len()`
-    /// may cover any block-aligned range contained within one strip; parity
-    /// reconstruction is byte-wise, so every survivor is read at the same
-    /// `in_chunklet_off` for exactly `out.len()` bytes.
+    /// Reconstruct a data range of a member that is gone, or faulted at RUNTIME
+    /// while the LD still believes it healthy (dead-but-not-yet-isolated). Counts
+    /// that position as lost in addition to the members that are gone or out of
+    /// date, and dispatches to the P/Q reconstruct that fits — within R6's budget
+    /// of 2. Errors (never returns wrong data) when that is exceeded or a survivor
+    /// read also faults. `out.len()` may cover any block-aligned range contained
+    /// within one strip; parity reconstruction is byte-wise, so every survivor is
+    /// read at the same `in_chunklet_off` for exactly `out.len()` bytes.
     fn reconstruct_data_range(
         &self,
         set_idx: usize,
@@ -303,13 +288,11 @@ impl LdRaid6 {
         in_chunklet_off: u64,
         out: &mut [u8],
     ) -> ChunkletResult<()> {
-        let mut ef = self.failed_data_positions(set_idx);
-        if !ef.contains(&data_pos) {
-            ef.push(data_pos);
-        }
-        ef.sort_unstable();
-        let p_ok = !self.parity_p_failed(set_idx);
-        let q_ok = !self.parity_q_failed(set_idx);
+        let ef: Vec<usize> = (0..self.data_per_set)
+            .filter(|&pos| pos == data_pos || !self.has_data(self.member_idx_data(set_idx, pos)))
+            .collect();
+        let p_ok = self.has_data(self.member_idx_p(set_idx));
+        let q_ok = self.has_data(self.member_idx_q(set_idx));
         match ef.len() {
             1 => {
                 if p_ok {
@@ -391,7 +374,7 @@ impl LdRaid6 {
                 if !reconstruct {
                     return Ok(false);
                 }
-                self.reconstruct_unmodified_data(
+                self.reconstruct_data_range(
                     addr.set_idx,
                     addr.data_pos,
                     addr.in_chunklet_off,
@@ -489,23 +472,33 @@ impl LdRaid6 {
                 }
             }
         }
-        self.report_suspects(suspects);
+        self.faults.report(suspects);
         result
     }
 
     /// Submit ONE set's strip writes with inline-degrade. All backends
     /// submit-and-wait every leg, so the surviving members are durable on
-    /// return; absorb up to `max_fail` runtime member failures (`2 −
-    /// open_time_failures` for the set — any ≤budget missing member reconstructs
-    /// to the correct new value from the parity that DID land), report the
-    /// failed members for fast isolation, and surface an error only when the set
-    /// exceeded its budget (genuine data loss).
-    fn submit_set_absorb(&self, ops: Vec<StripWrite<'_>>, max_fail: u32) -> ChunkletResult<()> {
+    /// return; absorb the failures of members the set can lose (any two missing
+    /// ones reconstruct to the correct new value from the parity that DID land),
+    /// report them for fast isolation, and surface an error only when the pool
+    /// cannot do without them (see [`crate::ld::degrade`]).
+    fn submit_set_absorb(&self, ops: Vec<StripWrite<'_>>, set_idx: usize) -> ChunkletResult<()> {
         let results = submit_strip_writes_detailed(&ops);
         let group_of = vec![0u32; ops.len()];
-        let suspects = absorb_degraded(&ops, &results, &group_of, &[max_fail])?;
-        self.report_suspects(suspects);
-        Ok(())
+        let stripe = self.stripe_key(set_idx, ops[0].in_chunklet_off);
+        let result = self.absorb(&ops, &results, &group_of, |_| set_idx);
+        self.faults.note_parity(&[stripe], result)
+    }
+
+    fn absorb(
+        &self,
+        ops: &[StripWrite<'_>],
+        results: &[ChunkletResult<()>],
+        group_of: &[u32],
+        set_of: impl Fn(u32) -> usize,
+    ) -> ChunkletResult<()> {
+        self.faults
+            .absorb(&self.desc, &self.members, ops, results, group_of, set_of)
     }
 
     /// True iff an online rebuild is currently backfilling `set_idx`.
@@ -637,6 +630,12 @@ impl LdRaid6 {
 
     fn stripe_key(&self, set_idx: usize, strip_base: u64) -> u64 {
         ((set_idx as u64) << 32) | (strip_base / self.strip_bytes)
+    }
+
+    /// Whether the member can be read, and has all that was written to it.
+    fn has_data(&self, idx: usize) -> bool {
+        let pd = self.members[idx].as_ref();
+        pd.is_some_and(|pd| pd.is_up_to_date(self.desc.members[idx].chunklet_index))
     }
 
     fn member_pd(&self, idx: usize) -> ChunkletResult<&Arc<PhysicalDisk>> {

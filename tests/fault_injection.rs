@@ -9,10 +9,12 @@
 
 mod common;
 
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use onyx_chunklet::pool::LdSpec;
-use onyx_chunklet::types::ChunkletState;
+use onyx_chunklet::types::{CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE, PD_RESERVED_BYTES};
+use onyx_chunklet::{LdId, PdId, PhysicalDisk, Pool, RaidLevel};
 use tempfile::TempDir;
 
 use common::fault::FaultInjectingBackend;
@@ -24,16 +26,13 @@ use common::{make_pool, open_subset, path_for_member, pattern};
 ///   fail a redundant write (this is the fix for the box META_FENCE bug).
 /// - Report the failed copy as a suspect for fast isolation.
 /// - Leave the surviving copies with the new data, the failed copy with the old
-///   data (real torn state) — repaired later by scrub / rebuild.
-///
-/// 3-way mirror so the test can demonstrate post-failure recovery via
-/// scrub_ld (which majority-votes) — the operator's recommended
-/// remediation per `LdMirror` module doc.
+///   data (real torn state), which nobody reads any more — repaired later by
+///   rebuild. Not a matter for scrub: the copy has no vote.
 #[test]
 #[ignore = "fault-injection: installs a test backend on a live PD"]
-fn mirror_partial_write_torn_state_then_scrub_recovers() {
+fn mirror_partial_write_leaves_the_failed_copy_out() {
     let dir = TempDir::new().unwrap();
-    let (pool, _) = make_pool(&dir, 3);
+    let (pool, _) = make_pool(&dir, 4);
     let id = pool.create_ld(LdSpec::mirror(3, 1, 1, 0)).unwrap();
     let ld = pool.open_ld(id).unwrap();
 
@@ -79,53 +78,75 @@ fn mirror_partial_write_torn_state_then_scrub_recovers() {
     assert_eq!(buf2, new_payload, "surviving copy 2 has new data");
 
     // copy 1 retains old data (write was rejected).
-    let mut buf1 = vec![0u8; 4096];
-    target_pd
-        .read_chunklet_user(desc.members[1].chunklet_index, 0, &mut buf1)
-        .unwrap();
-    assert_eq!(buf1, initial, "failed copy 1 keeps old data (torn state)");
+    let old = on_disk(&target_pd, desc.members[1].chunklet_index, 4096);
+    assert_eq!(old, initial, "failed copy 1 keeps old data (torn state)");
 
     assert!(
         injector.failed_count() >= 1,
         "fault should have been triggered at least once"
     );
 
-    // Restore the healthy backend before scrub (scrub does its own writes
-    // for commit_bad_marks; we don't want those failing).
+    // The disk answers again.
     let healthy = onyx_chunklet::io::make_backend(onyx_chunklet::io::IoBackendKind::Sync);
     for info in pool.list_pds() {
         pool.pd(info.pd_id).unwrap().set_backend(healthy.clone());
     }
 
-    // Scrub on a 3-way mirror majority-votes; the divergent copy 1 gets
-    // marked Bad in its bitmap.
-    let report = pool.scrub_ld(id).unwrap();
-    assert!(
-        !report.mismatches.is_empty(),
-        "scrub must detect the divergence"
-    );
-    assert_eq!(
-        report.marked_bad, 1,
-        "majority-vote should mark exactly one copy bad"
-    );
-    let (_, bm, _) = target_pd.snapshot();
-    assert_eq!(
-        bm.get(desc.members[1].chunklet_index).unwrap(),
-        ChunkletState::Bad,
-        "divergent copy must be quarantined post-scrub"
-    );
+    assert_left_out(&pool, id, target_pd_id, &new_payload);
 }
 
-/// Same torn-state + scrub contract as above, but the failing write is a
+/// What the disk holds, whoever may read it.
+fn on_disk(pd: &PhysicalDisk, chunklet: u32, len: usize) -> Vec<u8> {
+    let at = PD_RESERVED_BYTES + chunklet as u64 * CHUNKLET_SIZE + CHUNKLET_HEADER_BYTES;
+    let mut buf = vec![0u8; len];
+    let disk = std::fs::File::open(pd.path()).unwrap();
+    disk.read_exact_at(&mut buf, at).unwrap();
+    buf
+}
+
+/// The PD missed a write to the start of the LD: neither reads nor a scrub use its
+/// old data, and rebuilding without it needs nothing else.
+fn assert_left_out(pool: &Pool, id: LdId, missed: PdId, want: &[u8]) {
+    let assert_reads = |what: &str| {
+        let ld = pool.open_ld(id).unwrap();
+        for _ in 0..4 {
+            let mut got = vec![0u8; want.len()];
+            ld.read_at(0, &mut got).unwrap();
+            assert!(got == want, "{what}");
+        }
+    };
+    assert_reads("before the mark");
+    let desc = pool.find_ld(id).unwrap();
+    let m = desc.members.iter().find(|m| m.pd == missed).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let pd = pool.pd(missed).unwrap();
+    pd.read_chunklet_user(m.chunklet_index, 0, &mut buf)
+        .unwrap_err();
+
+    let report = pool.scrub_ld(id).unwrap();
+    assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
+    assert_eq!(report.marked_bad, 0);
+    let parity = desc.raid_level != RaidLevel::Mirror;
+    assert_eq!(report.sets_skipped_degraded, parity as usize);
+
+    pool.mark_pd_failed(missed).unwrap();
+    assert_eq!(pool.rebuild_ld(id).unwrap().rebuilt_members, 1);
+    let report = pool.scrub_ld(id).unwrap();
+    assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
+    assert_eq!(report.sets_skipped_degraded, 0);
+    assert_reads("rebuilt");
+}
+
+/// Same torn-state contract as above, but the failing write is a
 /// MULTI-STRIP variable-length span that now fans every strip × copy through
 /// one batched `submit_writes`. Confirms the batched submit still produces a
 /// clean K-1-of-K torn state (survivors fully new, failed copy fully old)
-/// across all strips, and scrub majority-votes the divergent copy Bad.
+/// across all strips.
 #[test]
 #[ignore = "fault-injection: installs a test backend on a live PD"]
-fn mirror_partial_write_torn_state_multi_strip_then_scrub() {
+fn mirror_partial_write_multi_strip_leaves_the_failed_copy_out() {
     let dir = TempDir::new().unwrap();
-    let (pool, _) = make_pool(&dir, 3);
+    let (pool, _) = make_pool(&dir, 4);
     let id = pool.create_ld(LdSpec::mirror(3, 1, 1, 0)).unwrap();
     let ld = pool.open_ld(id).unwrap();
 
@@ -173,42 +194,29 @@ fn mirror_partial_write_torn_state_multi_strip_then_scrub() {
         buf2, new_payload,
         "surviving copy 2 has new multi-strip data"
     );
-    let mut buf1 = vec![0u8; span];
-    target_pd
-        .read_chunklet_user(desc.members[1].chunklet_index, 0, &mut buf1)
-        .unwrap();
-    assert_eq!(buf1, initial, "failed copy 1 keeps old data (torn state)");
+    let old = on_disk(&target_pd, desc.members[1].chunklet_index, span);
+    assert_eq!(old, initial, "failed copy 1 keeps old data (torn state)");
     assert!(injector.failed_count() >= 1);
 
-    // Heal the backend, then scrub: 3-way majority-vote marks copy 1 Bad.
+    // The disk answers again.
     let healthy = onyx_chunklet::io::make_backend(onyx_chunklet::io::IoBackendKind::Sync);
     for info in pool.list_pds() {
         pool.pd(info.pd_id).unwrap().set_backend(healthy.clone());
     }
-    let report = pool.scrub_ld(id).unwrap();
-    assert!(
-        !report.mismatches.is_empty(),
-        "scrub must detect the multi-strip divergence"
-    );
-    assert_eq!(report.marked_bad, 1);
-    let (_, bm, _) = target_pd.snapshot();
-    assert_eq!(
-        bm.get(desc.members[1].chunklet_index).unwrap(),
-        ChunkletState::Bad
-    );
+    assert_left_out(&pool, id, target_pd_id, &new_payload);
 }
 
 /// R5 full-stripe write where the parity-PD's submit fails (post inline-degrade):
 /// - RIDES THROUGH: the K data strips landed and parity is reconstructible, so
 ///   within the R5 budget of 1 the write returns `Ok` (not an error).
 /// - Reports the parity PD as a suspect for fast isolation.
-/// - Parity strip on the failed PD didn't land — a subsequent scrub still
-///   detects the parity mismatch until rebuild restores it.
+/// - Parity strip on the failed PD didn't land, so nobody uses it until rebuild
+///   restores it.
 #[test]
 #[ignore = "fault-injection: installs a test backend on a live PD"]
-fn raid5_full_stripe_fault_on_parity_pd_detected_by_scrub() {
+fn raid5_full_stripe_fault_on_parity_pd_leaves_it_out() {
     let dir = TempDir::new().unwrap();
-    let (pool, _) = make_pool(&dir, 4);
+    let (pool, _) = make_pool(&dir, 5);
     let id = pool.create_ld(LdSpec::raid5(3, 1, 1, 0)).unwrap();
 
     // Pre-fault initialization to set a known parity baseline.
@@ -236,29 +244,25 @@ fn raid5_full_stripe_fault_on_parity_pd_detected_by_scrub() {
     assert_eq!(ev.pd_id, parity_pd, "suspect is the faulted parity PD");
     assert!(injector.failed_count() >= 1);
 
-    // Restore healthy backend for scrub.
+    // The disk answers again.
     let healthy = onyx_chunklet::io::make_backend(onyx_chunklet::io::IoBackendKind::Sync);
     for info in pool.list_pds() {
         pool.pd(info.pd_id).unwrap().set_backend(healthy.clone());
     }
 
-    let report = pool.scrub_ld(id).unwrap();
-    assert!(
-        !report.mismatches.is_empty(),
-        "scrub must detect parity mismatch after parity-write fault"
-    );
+    assert_left_out(&pool, id, parity_pd, &payload);
 }
 
 /// R6 full-stripe write where the Q-parity PD's submit fails. The Anvin
 /// incremental Q is a distinct code path from P (`g^i` GF(2⁸) weighting), so a
 /// fault landing on Q — the LAST member of a raid6 set — must (post
 /// inline-degrade) RIDE THROUGH on the surviving data + P (R6 budget 2), report
-/// the Q PD as a suspect, and only be caught by scrub until rebuild restores Q.
+/// the Q PD as a suspect, and leave it out until rebuild restores Q.
 #[test]
 #[ignore = "fault-injection: installs a test backend on a live PD"]
-fn raid6_full_stripe_fault_on_q_parity_detected_by_scrub() {
+fn raid6_full_stripe_fault_on_q_parity_leaves_it_out() {
     let dir = TempDir::new().unwrap();
-    let (pool, _) = make_pool(&dir, 5); // raid6(3) = 3 data + P + Q = 5 members
+    let (pool, _) = make_pool(&dir, 6); // raid6(3) = 3 data + P + Q = 5 members + a spare
     let id = pool.create_ld(LdSpec::raid6(3, 1, 1, 0)).unwrap();
 
     // Known baseline (4 full stripes; raid6(3) full stripe = 3 * 4096).
@@ -285,16 +289,12 @@ fn raid6_full_stripe_fault_on_q_parity_detected_by_scrub() {
     assert_eq!(ev.pd_id, q_pd, "suspect is the faulted Q PD");
     assert!(injector.failed_count() >= 1);
 
-    // Heal, then scrub: stale Q vs recomputed Q is a mismatch.
+    // The disk answers again.
     let healthy = onyx_chunklet::io::make_backend(onyx_chunklet::io::IoBackendKind::Sync);
     for info in pool.list_pds() {
         pool.pd(info.pd_id).unwrap().set_backend(healthy.clone());
     }
-    let report = pool.scrub_ld(id).unwrap();
-    assert!(
-        !report.mismatches.is_empty(),
-        "scrub must detect Q-parity mismatch after Q-write fault"
-    );
+    assert_left_out(&pool, id, q_pd, &vec![0x88u8; 12 * 4096]);
 }
 
 /// R6 double-PD failure → `rebuild_ld` reconstructs BOTH lost members onto
@@ -686,7 +686,7 @@ fn mirror_online_rebalance_concurrent_writes_preserve_data() {
 #[ignore = "fault-injection: installs a test backend on a live PD"]
 fn mirror_all_copies_fail_surfaces_error() {
     let dir = TempDir::new().unwrap();
-    let (pool, _) = make_pool(&dir, 3);
+    let (pool, _) = make_pool(&dir, 4);
     let id = pool.create_ld(LdSpec::mirror(3, 1, 1, 0)).unwrap();
     let desc = pool.find_ld(id).unwrap();
 
@@ -818,7 +818,7 @@ fn raid6_three_member_fault_exceeds_budget() {
 #[ignore = "fault-injection: installs a per-PD read fault on a live PD"]
 fn mirror_read_eio_reconstructs_from_sibling_and_suspects() {
     let dir = TempDir::new().unwrap();
-    let (pool, _) = make_pool(&dir, 3);
+    let (pool, _) = make_pool(&dir, 4);
     let id = pool.create_ld(LdSpec::mirror(3, 1, 1, 0)).unwrap();
     let ld = pool.open_ld(id).unwrap();
     let payload = pattern(1, 4096, 0);

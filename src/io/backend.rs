@@ -311,7 +311,7 @@ pub trait IoBackend: Send + Sync {
     /// when a sibling fails — so on return the surviving ops ARE durable, and
     /// the LD layer decides (per its redundancy budget) whether a subset of
     /// `Err`s is tolerable and can be absorbed into a degraded success (see
-    /// [`crate::ld::degrade::absorb_degraded`]). This is the primitive that
+    /// [`crate::ld::degrade::FaultReporter::absorb`]). This is the primitive that
     /// lets a RAID write ride through a single member's runtime EIO instead of
     /// discarding the surviving legs' success. Implementations should
     /// short-circuit on `len <= 1` to avoid backend-specific ceremony.
@@ -452,14 +452,18 @@ pub fn submit_strip_writes(ops: Vec<StripWrite<'_>>) -> ChunkletResult<()> {
 ///
 /// Empty batches return `[]`. The returned Vec always has `ops.len()` entries.
 /// Borrows `ops` so the caller can map results back to `(segment, member)` and
-/// look up failed members for [`crate::ld::degrade::absorb_degraded`].
+/// look up failed members for [`crate::ld::degrade::FaultReporter::absorb`].
 pub fn submit_strip_writes_detailed(ops: &[StripWrite<'_>]) -> Vec<ChunkletResult<()>> {
     let n = ops.len();
     if n == 0 {
         return Vec::new();
     }
     let backend = ops[0].pd.backend();
-    backend.submit_writes_detailed_with_class(current_io_class(), ops)
+    let results = backend.submit_writes_detailed_with_class(current_io_class(), ops);
+    for (op, _) in ops.iter().zip(&results).filter(|(_, result)| result.is_err()) {
+        op.pd.set_unreliable();
+    }
+    results
 }
 
 /// LD-side entry point for a PIPELINED batch: the LD produces its ops in stages
@@ -475,7 +479,7 @@ pub fn submit_strip_writes_detailed(ops: &[StripWrite<'_>]) -> Vec<ChunkletResul
 /// carrying the backend has to be named explicitly. Results are still per-op in
 /// the order the dispatch ASSIGNED (`DispatchedWrite::index`), which the LD must
 /// keep equal to the order it would have built a flat batch in — that is what
-/// lets `absorb_degraded` map a failure back to its segment.
+/// lets `FaultReporter::absorb` map a failure back to its segment.
 pub fn submit_strip_writes_dispatched<'a>(
     pd: &Arc<PhysicalDisk>,
     total_ops: usize,

@@ -33,35 +33,18 @@
 //!
 //! # Concurrency / crash-safety
 //!
-//! Both take `manifest_lock` for the cross-PD `commit_manifest` loop (ascending
-//! `PdId`, like `admit`). `reintegrate_wipe` keeps `pool_pd_count` FIXED, so a
-//! crash mid-loop can only leave some survivors naming the old tombstone and
-//! some the new PD — the highest-gen manifest wins at the next open and every PD
-//! still agrees on the count, so the pool opens cleanly and the stale entry is
-//! refreshed on the next commit. This count-invariance is the reason reintegrate
-//! reuses the slot rather than `retire + admit`.
+//! Both take `manifest_lock` and change the pool's lists with `commit_view`. A
+//! crash inside that leaves some PDs with the old list and some with the new one;
+//! the next open picks one (`view.rs`) and writes it to the others.
 //!
-//! `retire_failed_pd` DOES shrink `pool_pd_count`, which carries the SAME crash
-//! window as the shipped `admit` (which grows it): a crash mid cross-PD loop
-//! leaves some PDs at the old count and some at the new one, and `open` /
-//! `open_with_missing` currently require every present PD to agree on the count,
-//! so such a split-brain does NOT self-heal — an operator must re-stamp the
-//! stragglers (or the pool is rebuilt). The window is small (a few fsyncs on a
-//! quiescent pool) and identical in class to `admit`. Making `open` adopt the
-//! highest-gen count (mirroring how it already picks `ld_list`/`pd_list`) would
-//! close it for both; that hardening is deferred (it changes the most load-
-//! bearing path and wants dedicated crash-simulation coverage). Prefer
-//! `reintegrate_wipe` (count-invariant) whenever a replacement disk exists.
-//!
-//! A physically-returning *retired* disk carries a stale (old-count) superblock;
-//! it must rejoin via `admit` as a brand-new PD (its old `PdId` is no longer in
-//! the pd_list, so `reintegrate_wipe` correctly rejects it with "use `admit`").
+//! A physically-returning *retired* disk must rejoin via `admit` as a brand-new
+//! PD (its old `PdId` is no longer in the pd_list, so `reintegrate_wipe`
+//! correctly rejects it with "use `admit`"). An open leaves such a disk out.
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::RawDevice;
-use crate::pd::PhysicalDisk;
+use crate::pool::view::BitmapEdits;
 use crate::pool::{PdHealth, Pool};
-use crate::superblock::PoolPdEntry;
 use crate::types::{LdId, PdId};
 
 #[derive(Clone, Debug)]
@@ -87,13 +70,21 @@ impl Pool {
     /// safety gate (never wipe a still-referenced disk) and crash-safety.
     ///
     /// Rejects a blank/foreign-pool device (operator must `admit` a genuinely
-    /// new disk explicitly) and a disk whose old `PdId` is Healthy / already
-    /// retired / still held live (`PoolLocked`).
+    /// new disk explicitly) and a disk whose old `PdId` is Healthy (`PoolLocked`)
+    /// or already retired.
     pub fn reintegrate_wipe(&self, raw: RawDevice) -> ChunkletResult<ReintegrateReport> {
         // Claim the returned device up front (exclusive flock), same as
-        // open/admit. If the pool still holds this exact device live, this maps
-        // to `PoolLocked` — the safe rejection for an ambiguous double-open.
-        super::lock_devices_exclusive(std::slice::from_ref(&raw))?;
+        // open/admit. A disk that was back before the pool opened is attached as a
+        // failed PD, and the pool has the lock already.
+        let attached = self.attached_pd(&raw);
+        let failed = attached.filter(|id| self.pd_health(*id) == Some(PdHealth::Failed));
+        let raw = match failed.and_then(|id| self.pd(id)) {
+            Some(pd) => pd.clone_raw()?,
+            None => {
+                super::lock_devices_exclusive(std::slice::from_ref(&raw))?;
+                raw
+            }
+        };
 
         // On-disk identity WITHOUT opening it as a member. A blank / foreign disk
         // is never auto-reintegrated (guards against a wrongly-inserted disk).
@@ -114,29 +105,7 @@ impl Pool {
             )));
         }
 
-        // The old PdId must be a declared, Failed tombstone. Healthy = an active
-        // member (double-insert); unknown = already retired (use `admit`).
-        let seq = {
-            let s = self.state.read();
-            let seq = s
-                .pd_seq_to_id
-                .iter()
-                .find(|(_, id)| **id == old_pd_id)
-                .map(|(seq, _)| *seq);
-            let Some(seq) = seq else {
-                return Err(ChunkletError::Invariant(format!(
-                    "reintegrate: PD {} is not in this pool's pd_list (already retired?); use `admit`",
-                    old_pd_id
-                )));
-            };
-            if s.pd_health.get(&old_pd_id) != Some(&PdHealth::Failed) {
-                return Err(ChunkletError::Invariant(format!(
-                    "reintegrate: PD {} is not Failed (still an active member?); refusing to wipe",
-                    old_pd_id
-                )));
-            }
-            seq
-        };
+        self.check_failed_tombstone(old_pd_id)?;
 
         // ---- Safety gate: migrate any still-referenced members off the old PD
         // BEFORE wiping. Done WITHOUT manifest_lock (rebuild_ld takes it itself).
@@ -165,9 +134,14 @@ impl Pool {
             self.rebuild_ld(*ld_id)?;
             rebuilt_lds.push(*ld_id);
         }
-        // Re-verify no live descriptor still references the old PD; a leftover
-        // (e.g. unrecoverable set, or a Plain/Raid0 member with no redundancy)
-        // must NOT be wiped — that would be data loss.
+
+        // ---- Replace-in-place under manifest_lock: wipe + admit a fresh PdId at
+        // the same seq; pool_pd_count unchanged. The rebuilds took a while, so
+        // look again at what is about to be wiped.
+        let _commit = self.manifest_lock.lock();
+        self.check_failed_tombstone(old_pd_id)?;
+        // A leftover (e.g. unrecoverable set, or a Plain/Raid0 member with no
+        // redundancy) must NOT be wiped — that would be data loss.
         if self
             .state
             .read()
@@ -183,45 +157,35 @@ impl Pool {
             )));
         }
 
-        // ---- Replace-in-place under manifest_lock: wipe + admit a fresh PdId at
-        // the same seq; pool_pd_count unchanged.
-        let _commit = self.manifest_lock.lock();
         let new_pd_id = PdId::new_v4();
 
         // Swap the tombstone entry (old_pd_id @ seq, FAILED) for the fresh PD
         // (new @ seq); spare_pct and the backend come from a SURVIVOR.
-        let (spare_pct, ld_bytes, cpg_bytes, new_pd_list, failed, shared_backend) = {
+        let mut view = self.current_view()?;
+        let entry = view
+            .pd_list
+            .iter_mut()
+            .find(|e| e.pd_id == old_pd_id)
+            .ok_or_else(|| {
+                ChunkletError::Invariant(format!(
+                    "reintegrate: PD {} vanished from pd_list",
+                    old_pd_id
+                ))
+            })?;
+        entry.pd_id = new_pd_id;
+        entry.flags = 0;
+        let seq = entry.pd_seq;
+        let (spare_pct, shared_backend) = {
             let s = self.state.read();
             let survivor = s
                 .pds
                 .iter()
-                .find(|(id, _)| **id != old_pd_id)
-                .map(|(_, pd)| pd.clone())
+                .find(|(id, _)| s.pd_health.get(id) == Some(&PdHealth::Healthy))
+                .map(|(_, pd)| pd)
                 .ok_or_else(|| {
                     ChunkletError::Invariant("reintegrate: pool has no other live PD".into())
                 })?;
-            let (body, _, _) = survivor.snapshot();
-            let mut list = s.pd_list.clone();
-            let entry = list
-                .iter_mut()
-                .find(|e| e.pd_id == old_pd_id)
-                .ok_or_else(|| {
-                    ChunkletError::Invariant(format!(
-                        "reintegrate: PD {} vanished from pd_list",
-                        old_pd_id
-                    ))
-                })?;
-            entry.pd_id = new_pd_id;
-            entry.pd_seq = seq;
-            entry.flags = 0;
-            (
-                body.spare_pct,
-                s.ld_list.encode()?,
-                s.cpg_list.encode()?,
-                list,
-                s.failed_pds(),
-                survivor.backend(),
-            )
+            (survivor.with_body(|b| b.spare_pct), survivor.backend())
         };
 
         // No descriptor can issue new IO to old_pd_id after the safety gate.
@@ -230,25 +194,12 @@ impl Pool {
         shared_backend.unregister_pd(old_pd_id)?;
 
         // Wipe + initialize the returned device as the fresh PD (init zeroes the
-        // bitmap → no stale Used chunklets survive, so no fsck needed).
-        let new_pd = PhysicalDisk::init(
-            raw,
-            self.pool_id,
-            new_pd_id,
-            seq,
-            new_pd_list.len() as u32,
-            new_pd_list.clone(),
-            spare_pct,
-            ld_bytes,
-            cpg_bytes,
-        )?;
-
-        // Commit the swapped pd_list to every SURVIVING PD (ascending PdId via
-        // the BTreeMap); pool_pd_count is unchanged (replace-in-place). The old
-        // PD is no longer in the list, so it is skipped: its device is the one we
-        // just wiped into `new_pd`, so writing through a stale handle would
-        // clobber the fresh superblock.
-        self.commit_pd_list(&new_pd_list, &failed)?;
+        // bitmap → no stale Used chunklets survive, so no fsck needed), then commit
+        // the swapped list to every SURVIVING PD; pool_pd_count is unchanged
+        // (replace-in-place). The old PD is no longer in the list, so it is
+        // skipped: its device is the one just wiped into `new_pd`, so writing
+        // through a stale handle would clobber the fresh superblock.
+        let new_pd = self.commit_new_pd(raw, new_pd_id, &view, spare_pct)?;
         // Registration is deliberately after every fallible manifest write:
         // an aborted replacement must not leave the fresh ID in shared lane
         // accounting when it was never published into PoolState.
@@ -258,8 +209,9 @@ impl Pool {
         {
             let mut s = self.state.write();
             s.pds.remove(&old_pd_id);
+            s.returned.remove(&old_pd_id);
             s.pds.insert(new_pd_id, new_pd);
-            s.set_pd_list(new_pd_list);
+            s.set_pd_list(view.pd_list);
             s.pd_health.remove(&old_pd_id);
             s.pd_health.insert(new_pd_id, PdHealth::Healthy);
             s.draining.remove(&old_pd_id);
@@ -272,6 +224,22 @@ impl Pool {
             rebuilt_lds,
             referenced_members_blocking,
         })
+    }
+
+    /// The PdId of a returned disk must be a declared, Failed tombstone. Healthy =
+    /// an active member (double-insert); unknown = already retired (use `admit`).
+    fn check_failed_tombstone(&self, pd_id: PdId) -> ChunkletResult<()> {
+        match self.pd_health(pd_id) {
+            Some(PdHealth::Failed) => Ok(()),
+            Some(PdHealth::Healthy) => Err(ChunkletError::Invariant(format!(
+                "reintegrate: PD {} is not Failed (still an active member?); refusing to wipe",
+                pd_id
+            ))),
+            None => Err(ChunkletError::Invariant(format!(
+                "reintegrate: PD {} is not in this pool's pd_list (already retired?); use `admit`",
+                pd_id
+            ))),
+        }
     }
 
     /// Retire a `Failed`, ABSENT, unreferenced tombstone: remove it from the
@@ -336,31 +304,20 @@ impl Pool {
         // Re-dense: survivors keep their flags, take new seqs [0, count-1) in
         // ascending old-seq order. Descriptors reference PdId (not seq), so no
         // descriptor changes — only the pool bookkeeping does.
-        let (new_pd_list, failed) = {
-            let s = self.state.read();
-            let mut kept: Vec<PoolPdEntry> = s
-                .pd_list
-                .iter()
-                .filter(|e| e.pd_id != old_pd_id)
-                .cloned()
-                .collect();
-            kept.sort_by_key(|e| e.pd_seq);
-            for (new_seq, e) in kept.iter_mut().enumerate() {
-                e.pd_seq = new_seq as u32;
-            }
-            (kept, s.failed_pds())
-        };
-
-        // Cross-PD commit (ascending PdId via BTreeMap iteration): each survivor
-        // records the re-densed pd_list, the shrunk count, AND its OWN new seq.
-        self.commit_pd_list(&new_pd_list, &failed)?;
+        let mut view = self.current_view()?;
+        view.pd_list.retain(|e| e.pd_id != old_pd_id);
+        view.pd_list.sort_by_key(|e| e.pd_seq);
+        for (new_seq, e) in view.pd_list.iter_mut().enumerate() {
+            e.pd_seq = new_seq as u32;
+        }
+        self.commit_view(&view, &BitmapEdits::new(), None)?;
 
         // Publish: forget the tombstone, rebuild the seq map from the new list.
         {
             let mut s = self.state.write();
             s.pd_health.remove(&old_pd_id);
             s.draining.remove(&old_pd_id);
-            s.set_pd_list(new_pd_list);
+            s.set_pd_list(view.pd_list);
         }
         Ok(())
     }
