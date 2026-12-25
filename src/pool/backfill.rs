@@ -204,8 +204,9 @@ impl<'a> Backfill<'a> {
         next: &AtomicUsize,
         filled: &mpsc::Sender<ChunkletResult<usize>>,
     ) {
-        let mut buf = match batch_buf(&*self.engine) {
-            Ok(buf) => buf,
+        let bufs = batch_buf(&*self.engine).and_then(|a| Ok((a, batch_buf(&*self.engine)?)));
+        let (mut buf, mut there) = match bufs {
+            Ok(bufs) => bufs,
             Err(e) => {
                 self.progress.stop.store(true, Ordering::Relaxed);
                 self.workers.fetch_and(!(1 << worker), Ordering::Relaxed);
@@ -223,7 +224,8 @@ impl<'a> Backfill<'a> {
                 break;
             };
             // A panic must not leave the LD with a rebuild that never ends.
-            let fill = || self.fill_set(worker, live, set_idx, sr, buf.as_mut_slice());
+            let bufs = (buf.as_mut_slice(), there.as_mut_slice());
+            let fill = || self.fill_set(worker, live, set_idx, sr, bufs);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fill));
             let res = match res.unwrap_or_else(|_| Err(Unfilled::Stop(self.broken(&"panic")))) {
                 Ok(()) => Ok(set_idx),
@@ -274,14 +276,14 @@ impl<'a> Backfill<'a> {
     }
 
     /// Fill the new members of one set, `buf` at a time. Stops if a PD of `live` misses a
-    /// write or fails.
+    /// write or fails. `there` is as large as `buf`.
     fn fill_set(
         &self,
         worker: usize,
         live: &BTreeSet<PdId>,
         set_idx: usize,
         sr: &SetRebuild,
-        buf: &mut [u8],
+        (buf, there): (&mut [u8], &mut [u8]),
     ) -> Result<(), Unfilled> {
         let stop = |why: &dyn std::fmt::Display| Err(Unfilled::Stop(self.broken(why)));
         let strip_bytes = self.engine.strip_bytes();
@@ -295,6 +297,7 @@ impl<'a> Backfill<'a> {
             let n = batch.min(stripes - s);
             let base_off = s * strip_bytes;
             let buf = &mut buf[..(n * strip_bytes) as usize];
+            let there = &mut there[..buf.len()];
             let _io = self.runtime.io_lock.read();
             // Hold the SAME stripe locks foreground writes take, in the same
             // globally-sorted order, across reconstruct + shadow write +
@@ -327,6 +330,15 @@ impl<'a> Backfill<'a> {
                     self.engine
                         .reconstruct_member_strip(midx, base_off, buf)
                         .map_err(Unfilled::Skip)?;
+                }
+                // What was never written in the LD stays unused on the disk too, which has
+                // discarded the chunklet (`super::discard`). NVMe disks go on reading as what
+                // they read as once, until the next write.
+                let is_there = is_zero(buf)
+                    && shadow.pd.read_chunklet_user(shadow.chunklet_index, base_off, there).is_ok()
+                    && is_zero(there);
+                if is_there {
+                    return Ok(());
                 }
                 let write = StripWrite {
                     pd: shadow.pd.clone(),
@@ -443,6 +455,10 @@ fn work_order(targets_by_set: &[Option<SetRebuild>]) -> Vec<(usize, &SetRebuild)
     todo.into_iter().map(|(_, _, set_idx, sr)| (set_idx, sr)).collect()
 }
 
+fn is_zero(buf: &[u8]) -> bool {
+    buf.chunks(4096).all(|page| page.iter().fold(0, |all, byte| all | byte) == 0)
+}
+
 fn batch_buf(engine: &dyn ReconstructEngine) -> ChunkletResult<AlignedBuf> {
     let strips = (BATCH_BYTES / engine.strip_bytes()).max(1);
     AlignedBuf::new((strips * engine.strip_bytes()) as usize)
@@ -450,6 +466,8 @@ fn batch_buf(engine: &dyn ReconstructEngine) -> ChunkletResult<AlignedBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
     use crate::io::{IoBackend, RawDevice, StripRead};
     use crate::pool::{LdSpec, PoolConfig, RebalanceOptions, ShadowTarget};
@@ -711,6 +729,38 @@ mod tests {
         assert_eq!(t.pool.rebuild_ld(t.ld).unwrap().rebuilt_members, 2);
         t.assert_holds(0);
         assert!(t.pool.scrub_ld(t.ld).unwrap().mismatches.is_empty());
+    }
+
+    /// Zeros are written only over something else. The disks of the pool are sparse files.
+    #[test]
+    fn zeros_that_are_there_are_not_written() {
+        for spec in [LdSpec::mirror(2, 1, 1, 0), LdSpec::raid6(2, 1, 1, 0)] {
+            let t = make_pool(5, spec);
+            let stored = || -> u64 {
+                let files = std::fs::read_dir(t.dir.path()).unwrap();
+                files.map(|f| f.unwrap().metadata().unwrap().blocks() * 512).sum()
+            };
+            let lost = t.set(0)[0];
+            // What an LD that is gone left behind.
+            let old = 3 * BATCH_BYTES;
+            for pd in t.pool.state.read().pds.values() {
+                for idx in pd.to_discard() {
+                    pd.write_chunklet_user(idx, old, &[0xee; 4096]).unwrap();
+                }
+            }
+            let before = stored();
+            t.pool.mark_pd_failed(lost).unwrap();
+            assert_eq!(t.pool.rebuild_ld(t.ld).unwrap().rebuilt_members, 1);
+            let grown = stored() - before;
+            assert!(grown <= LEN as u64 + 2 * BATCH_BYTES, "it wrote {grown} bytes");
+            t.assert_holds(0);
+            assert!(t.pool.scrub_ld(t.ld).unwrap().mismatches.is_empty());
+            let new = t.pool.find_ld(t.ld).unwrap().members[0];
+            let mut got = vec![1; 4096];
+            let pd = t.pool.pd(new.pd).unwrap();
+            pd.read_chunklet_user(new.chunklet_index, old, &mut got).unwrap();
+            assert!(is_zero(&got));
+        }
     }
 
     /// A drained disk that misses a write after it was copied: the copy got that write.

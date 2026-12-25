@@ -24,6 +24,7 @@
 
 #[cfg(test)]
 pub(crate) mod crash_point;
+mod discard;
 mod health;
 
 use std::path::Path;
@@ -32,6 +33,9 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+use self::discard::Discarded;
+#[cfg(test)]
+pub(crate) use self::discard::DISCARD_BYTES;
 use self::health::OutOfDate;
 use crate::bitmap::Bitmap;
 use crate::error::{ChunkletError, ChunkletResult};
@@ -69,6 +73,7 @@ pub struct PhysicalDisk {
     /// Default false; never consulted on the write path.
     read_faulting: std::sync::atomic::AtomicBool,
     out_of_date: OutOfDate,
+    discarded: Discarded,
     /// See [`PhysicalDisk::set_unreliable`].
     unreliable: AtomicBool,
 }
@@ -204,6 +209,7 @@ impl PhysicalDisk {
             backend: parking_lot::RwLock::new(default_backend()),
             read_faulting: std::sync::atomic::AtomicBool::new(false),
             out_of_date: OutOfDate::default(),
+            discarded: Discarded::default(),
             unreliable: AtomicBool::new(false),
         });
         // Write initial state to slot A (head + tail).
@@ -265,6 +271,7 @@ impl PhysicalDisk {
             backend: parking_lot::RwLock::new(default_backend()),
             read_faulting: std::sync::atomic::AtomicBool::new(false),
             out_of_date: OutOfDate::default(),
+            discarded: Discarded::default(),
             unreliable: AtomicBool::new(false),
         }))
     }
@@ -484,6 +491,7 @@ impl PhysicalDisk {
         s.pd_seq_in_pool = slot.body.pd_seq_in_pool;
         s.body = slot.body;
         self.out_of_date.drop_freed(&new_bitmap);
+        self.discarded.drop_used(&new_bitmap);
         s.manifest_gen = new_gen;
         s.active_sb_slot = new_sb_slot;
         s.active_bitmap_slot = new_bitmap_slot;

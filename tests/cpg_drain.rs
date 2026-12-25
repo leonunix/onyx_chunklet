@@ -272,6 +272,9 @@ fn drain_pd_does_not_make_a_bad_chunklet_a_good_one() {
     let id = pool.create_ld(LdSpec::raid5(3, 1, 1, 0)).unwrap();
     let payload = pattern(1, 36 << 10, 0);
     pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+    // Zeros would not be copied, and the copy is stopped at 5 MiB.
+    let more = pattern(2, 8 << 20, 0);
+    pool.open_ld(id).unwrap().write_at(12 << 20, &more).unwrap();
     let bad = pool.find_ld(id).unwrap().members[0];
     let pd = pool.pd(bad.pd).unwrap();
     pd.write_chunklet_user(bad.chunklet_index, 0, &[7; 4096]).unwrap();
@@ -347,6 +350,39 @@ fn drained_flag_persists_across_reopen() {
         .unwrap();
     assert_eq!(drained.state, PdOperationalState::Drained);
     assert_eq!(metrics.drained_pds, 1);
+}
+
+#[test]
+fn a_drained_pd_is_filled_again_after_it_was_taken_back() {
+    let dir = TempDir::new().unwrap();
+    let (pool, paths) = make_pool(&dir, 4);
+    let id = pool.create_ld(LdSpec::mirror(2, 2, 1, 0)).unwrap();
+    let payload = pattern(3, 64 << 10, 0);
+    pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+    let pd_id = pool.find_ld(id).unwrap().members[0].pd;
+    let on_it = |pool: &Pool| {
+        let members = pool.find_ld(id).unwrap().members;
+        members.iter().filter(|m| m.pd == pd_id).count()
+    };
+    let refused = |pool: &Pool| pool.undrain_pd(pd_id).unwrap_err().to_string();
+    assert!(refused(&pool).contains("is not a drained one"));
+
+    pool.drain_pd(pd_id).unwrap();
+    pool.rebalance(Default::default()).unwrap();
+    assert_eq!(on_it(&pool), 0);
+    pool.undrain_pd(pd_id).unwrap();
+    assert!(refused(&pool).contains("is not a drained one"));
+    drop(pool);
+
+    let pool = open_full(&paths);
+    let metrics = pool.metrics().unwrap();
+    assert_eq!((metrics.drained_pds, metrics.healthy_pds), (0, 4));
+    assert!(pool.needs_rebalance(5.0).unwrap());
+    pool.rebalance(Default::default()).unwrap();
+    assert_eq!(on_it(&pool), 1);
+    let mut got = vec![0u8; payload.len()];
+    pool.open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+    assert!(got == payload);
 }
 
 #[test]

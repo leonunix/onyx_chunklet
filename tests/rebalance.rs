@@ -154,7 +154,12 @@ fn rebalance_does_not_copy_a_bad_chunklet() {
 fn rebalance_tries_another_pd_after_one_failed() {
     let dir = tempfile::tempdir().unwrap();
     let (pool, _paths) = make_pool(&dir, 8);
-    make_raid6(&pool, 2);
+    let handle = pool.open_ld(make_raid6(&pool, 2)).unwrap();
+    // Zeros would not be written to the new PDs.
+    for row in 0..2 {
+        let at = handle.capacity_bytes() / 2 * row;
+        handle.write_at(at, &pattern(1, 256 * 1024, 0)).unwrap();
+    }
     let old: Vec<_> = pool.list_pds().iter().map(|pd| pd.pd_id).collect();
     admit_blank(&pool, &dir, "pd8");
     admit_blank(&pool, &dir, "pd9");

@@ -59,13 +59,19 @@ impl TestPool {
             let ld = self.pool.create_ld(LdSpec::mirror(2, 1, rows, 0)).ok()?;
             Some((rows, ld))
         });
-        let (rows, ld) = lds.find_map(|ld| ld).unwrap();
-        let handle = self.pool.open_ld(ld).unwrap();
-        for row in 0..rows as u64 {
-            handle.write_at(row * handle.capacity_bytes() / rows as u64, &data(row)).unwrap();
-        }
+        let (_, ld) = lds.find_map(|ld| ld).unwrap();
+        self.write_rows(ld);
         assert!(self.room().short.is_some());
         ld
+    }
+
+    /// Zeros would not be written to other disks.
+    fn write_rows(&self, ld: LdId) {
+        let handle = self.pool.open_ld(ld).unwrap();
+        let rows = self.pool.find_ld(ld).unwrap().num_rows as u64;
+        for row in 0..rows {
+            handle.write_at(row * handle.capacity_bytes() / rows, &data(row)).unwrap();
+        }
     }
 
     fn assert_holds_data(&self, ld: LdId) {
@@ -214,6 +220,7 @@ fn a_disk_that_fails_writes_is_used_last() {
     let t = TestPool::new(4, 6);
     t.pool.set_keep_recovery_room(false);
     let ld = t.pool.create_ld(LdSpec::mirror(2, 1, 10, 0)).unwrap();
+    t.write_rows(ld);
     let pds: Vec<PdId> = t.pool.list_pds().iter().map(|pd| pd.pd_id).collect();
     let (gone, flaky) = (pds[3], pds[0]);
     let was_on = [gone, flaky].map(|pd| t.members_on(ld, pd));

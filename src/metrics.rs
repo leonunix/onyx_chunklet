@@ -74,6 +74,11 @@ pub struct PdMetrics {
     pub spare_chunklets: u32,
     pub bad_chunklets: u32,
     pub migrating_chunklets: u32,
+    /// Of the free and the spare ones, those that the disk knows to be unused
+    /// ([`Pool::discard_unused`]).
+    pub discarded_chunklets: u32,
+    /// Why the disk is not told of any more.
+    pub discard_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -127,14 +132,19 @@ impl Pool {
                 Some(pd) => {
                     let info = pd.info();
                     let (_, bitmap, _) = pd.snapshot();
-                    build_live_pd_metrics(
-                        info,
-                        bitmap,
-                        state,
-                        drained,
-                        draining,
-                        pd.backend().name(),
-                    )
+                    let (discarded_chunklets, discard_error) = pd.discarded();
+                    PdMetrics {
+                        discarded_chunklets,
+                        discard_error,
+                        ..build_live_pd_metrics(
+                            info,
+                            bitmap,
+                            state,
+                            drained,
+                            draining,
+                            pd.backend().name(),
+                        )
+                    }
                 }
                 None => PdMetrics {
                     pd_id: *pd_id,
@@ -159,6 +169,8 @@ impl Pool {
                     spare_chunklets: 0,
                     bad_chunklets: 0,
                     migrating_chunklets: 0,
+                    discarded_chunklets: 0,
+                    discard_error: None,
                 },
             };
             pds.push(metric);
@@ -289,6 +301,8 @@ fn build_live_pd_metrics(
         spare_chunklets: spare,
         bad_chunklets: bad,
         migrating_chunklets: migrating,
+        discarded_chunklets: 0,
+        discard_error: None,
     }
 }
 

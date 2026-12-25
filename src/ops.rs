@@ -94,6 +94,8 @@ pub struct PdSnapshot {
     pub spare_chunklets: u32,
     pub bad_chunklets: u32,
     pub migrating_chunklets: u32,
+    pub discarded_chunklets: u32,
+    pub discard_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -450,6 +452,8 @@ impl PdSnapshot {
             spare_chunklets: m.spare_chunklets,
             bad_chunklets: m.bad_chunklets,
             migrating_chunklets: m.migrating_chunklets,
+            discarded_chunklets: m.discarded_chunklets,
+            discard_error: m.discard_error.clone(),
         }
     }
 }

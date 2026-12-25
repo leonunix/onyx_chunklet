@@ -164,6 +164,23 @@ impl Pool {
         Ok(())
     }
 
+    /// Take a PD back into use that [`Pool::drain_pd`] emptied. A rebalance fills it again.
+    pub fn undrain_pd(&self, pd_id: PdId) -> ChunkletResult<()> {
+        let _commit = self.manifest_lock.lock();
+        let mut view = self.current_view()?;
+        let entry = view.pd_list.iter_mut().find(|e| e.pd_id == pd_id);
+        let drained = entry.filter(|e| e.flags & pool_pd_flags::DRAINED != 0);
+        let Some(entry) = drained else {
+            return Err(ChunkletError::Invariant(format!(
+                "undrain_pd: PD {pd_id} is not a drained one of this pool"
+            )));
+        };
+        entry.flags &= !pool_pd_flags::DRAINED;
+        self.commit_view(&view, &BitmapEdits::new(), None)?;
+        self.state.write().set_pd_list(view.pd_list);
+        Ok(())
+    }
+
     /// Returns true if the given PD is currently being drained.
     pub fn is_pd_draining(&self, pd_id: PdId) -> bool {
         self.state.read().draining.contains(&pd_id)

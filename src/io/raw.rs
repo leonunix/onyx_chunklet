@@ -194,6 +194,30 @@ impl RawDevice {
         self.write_loop(buf, offset)
     }
 
+    /// Tell the disk that nobody needs what is in this range. What it reads as from then on is
+    /// up to the disk; most say zeros. In a file the range becomes a hole.
+    pub fn discard(&self, offset: u64, len: u64) -> ChunkletResult<()> {
+        self.bounds_check(offset, len)?;
+        let fd = self.file.as_raw_fd();
+        let ret = if self.file.metadata()?.file_type().is_block_device() {
+            let range = [offset, len];
+            // SAFETY: BLKDISCARD reads two u64 and our fd is valid.
+            unsafe { libc::ioctl(fd, 0x1277 /* BLKDISCARD */, range.as_ptr()) }
+        } else {
+            let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            // SAFETY: no memory of ours is involved.
+            unsafe { libc::fallocate(fd, mode, offset as libc::off_t, len as libc::off_t) }
+        };
+        if ret != 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(ChunkletError::Device {
+                path: self.path.clone(),
+                reason: format!("discard offset={offset} len={len}: {error}"),
+            });
+        }
+        Ok(())
+    }
+
     pub fn sync(&self) -> ChunkletResult<()> {
         if !self.sync_required {
             return Ok(());

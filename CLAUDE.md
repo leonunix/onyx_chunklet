@@ -249,6 +249,7 @@ Anvin 体系下成立——也就是说必须 encode/decode/RMW 全部用 Anvin�
   上限的 set（`urgent`）每个先放一个，再管其余的。还没地方放的坏成员占着它自己的盘：同 set 的其他成员不能
   放到那块盘上。写失败过的盘最后单独搬一次，免得它一失败，别的也跟着停。
 - drain 相反：先查全部放得下才开始搬（`Room::homeless`），否则搬几个小时盘还是拔不走。
+- `undrain_pd` 把 drain 过的盘放回来用，rebalance 会再填满它。
 - 重建、drain、rebalance 是同一套搬成员的流程（`src/pool/migrate.rs` 的 `move_members`），只有"哪些成员搬到
   哪"不同。拷贝在 `src/pool/backfill.rs`：每个线程各填一个 set，每批 256 KiB，批内持
   `io_lock.read()` + stripe lock，批间全放掉。发起的线程每 10 s 把填好的 set 一起提交，**单次提交必须
@@ -272,6 +273,19 @@ Anvin 体系下成立——也就是说必须 encode/decode/RMW 全部用 Anvin�
   两个同时进来的 `reintegrate_wipe` 谁也挡不住谁：前一个已经擦完并放上新数据，后一个再擦就是丢数据。
 - **池满了也要能恢复**：`add_disk` 加一块新盘后重建就有地方了；坏盘自己回来而别处放不下时，
   `reintegrate_wipe` 先把它当新盘加进来，重建过去，再退役旧身份（`replace_first`）。前提是它上面没有最后一份好数据。
+- **没有 LD 用的 chunklet 要告诉盘**（`src/pd/discard.rs` + `src/pool/discard.rs`）：闪存盘不知道哪里空闲，就会把
+  旧数据一直搬来搬去。2026-12-25 实测：写满过一次的 10 块盘写放大 2.1、单盘速度只剩四分之一；只归还 10% 的空闲
+  chunklet，写放大就降到 1.1。上层定期调 `Pool::discard_unused`，它自己控制速度（一次 64 MiB，整块一次会让盘停
+  4 ms；没有数据的盘不限速，整盘不到一分钟）。安全靠两点：释放是在新列表落盘之后、LD 的 `io_lock.write()` 之下做的，所以不会再有人读，崩溃也不会
+  把它变回成员；丢弃全程持 `manifest_lock`，所以不会有人同时拿走它。**以后任何直接把 bitmap 改成 `Free` 的路径都
+  必须守住这个顺序**，否则读到的就是零。丢弃从块尾往前、header 最后，所以重开后 header 是零就等于"已经丢过"。
+- **LD 里面的空闲空间由上层报**（`Pool::discard_in_ld`，`src/pool/discard_in_ld.rs`）：池子基本就是一个大 LD，只丢没人用的
+  chunklet 不够（满负荷写 30 分钟，写放大从 1.1 回到 1.9）。规则：只收整条带，一组里所有成员一起丢，这样校验正好是全零的校验；
+  成员盘必须试过"丢弃后读到零"（`gives_zeros`，每次 open 在没人用的 chunklet 上试一次）；缺成员、在重建或搬移时返回
+  `false`，上层以后再来；中途出错的条带记成 torn（`note_parity`），下次写会重算全部校验。命令走 io_uring，一条带 32 段、
+  每块盘同时一条（`src/io/discard.rs`），返回时不会还有命令在盘里。**一次别给太多**：引擎中途死掉，这一次给的条带
+  校验都可能是错的，要等再丢一次或整条带重写才对（和写到一半崩溃一样，只是范围大得多）。
+- 重建和搬匀时，内容全零、而新位置读出来也已经是零的那一批不写（`backfill.rs`），免得把刚归还的空间又占上。
 - crash mid-rebuild：通过 chunklet `generation` 字段判断，rebuild 写入 `gen+1`，旧
   数据 `gen`，启动时 chunklet header gen < superblock 记录的 target gen → 重新
   rebuild 这个 chunklet。

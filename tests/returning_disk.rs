@@ -309,6 +309,9 @@ fn a_rebuild_does_not_read_a_member_that_missed_a_write() {
     let (pool, paths) = make_pool(&dir, 7);
     let ld = pool.create_ld(LdSpec::raid6(3, 1, 1, 0)).unwrap();
     write(&pool, ld, 1);
+    // Zeros would not be written to the new disk.
+    let more = pattern(3, 8 << 20, 0);
+    pool.open_ld(ld).unwrap().write_at(12 << 20, &more).unwrap();
     let members = pool.find_ld(ld).unwrap().members;
     pool.mark_pd_failed(members[0].pd).unwrap();
 

@@ -24,6 +24,8 @@
 mod crash_tests;
 mod backfill;
 mod cpg;
+mod discard;
+mod discard_in_ld;
 mod disk;
 mod drain;
 mod fsck;

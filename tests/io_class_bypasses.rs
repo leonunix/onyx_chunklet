@@ -181,6 +181,8 @@ fn rebuild_marks_backfill_maintenance_and_write_forward_keeps_caller_class() {
     let dir = tempfile::tempdir().unwrap();
     let (pool, paths) = make_pool(&dir, 3);
     let ld_id = pool.create_ld(LdSpec::mirror(2, 1, 1, 0)).unwrap();
+    // Zeros would not be written to the new member.
+    pool.open_ld(ld_id).unwrap().write_at(0, &vec![0x3c; 1 << 20]).unwrap();
     let failed_pd = pool.find_ld(ld_id).unwrap().members[0].pd;
     drop(pool);
 

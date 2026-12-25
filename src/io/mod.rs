@@ -13,6 +13,7 @@
 
 pub mod aligned;
 pub mod backend;
+pub(crate) mod discard;
 pub mod raw;
 pub mod scheduler;
 pub mod scratch;
