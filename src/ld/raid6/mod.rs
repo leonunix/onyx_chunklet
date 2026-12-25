@@ -107,9 +107,8 @@ const CHUNKLET_USER_BYTES: u64 = CHUNKLET_SIZE - CHUNKLET_HEADER_BYTES;
 /// reach (see the windowed-submit result: inert).
 ///
 /// Non-zero hands segments to the backend one at a time as their syndromes
-/// finish, so segment i+1's compute overlaps segment i's device time. Only the
-/// clean healthy full-stripe/RMW batch is eligible; every bail (degraded set,
-/// rebuild, overlapping stripe, Phase-1 read fault) is unchanged.
+/// finish, so segment i+1's compute overlaps segment i's device time. Not for an
+/// LD with members that are gone.
 static PIPELINE_WINDOW_STRIPES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -455,16 +454,7 @@ impl LdRaid6 {
 
     /// True iff an online rebuild is currently backfilling `set_idx`.
     fn set_being_rebuilt(&self, set_idx: usize) -> bool {
-        self.rebuild
-            .read()
-            .as_ref()
-            .map(|p| {
-                p.targets_by_set
-                    .get(set_idx)
-                    .map(|o| o.is_some())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        self.rebuild.read().as_ref().is_some_and(|p| p.filling(set_idx).is_some())
     }
 
     /// While holding the stripe lock, mirror this stripe's just-computed strips
@@ -484,11 +474,7 @@ impl LdRaid6 {
         let Some(progress) = guard.as_ref() else {
             return;
         };
-        let Some(sr) = progress
-            .targets_by_set
-            .get(set_idx)
-            .and_then(|o| o.as_ref())
-        else {
+        let Some(sr) = progress.filling(set_idx) else {
             return;
         };
         if !sr.takes_writes_to(strip_base / self.strip_bytes) {

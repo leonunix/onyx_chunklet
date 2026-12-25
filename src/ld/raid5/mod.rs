@@ -316,16 +316,7 @@ impl LdRaid5 {
     }
 
     fn set_being_rebuilt(&self, set_idx: usize) -> bool {
-        self.rebuild
-            .read()
-            .as_ref()
-            .map(|p| {
-                p.targets_by_set
-                    .get(set_idx)
-                    .map(|o| o.is_some())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        self.rebuild.read().as_ref().is_some_and(|p| p.filling(set_idx).is_some())
     }
 
     /// Mirror this stripe's computed strips to the online-rebuild shadow(s) for
@@ -341,11 +332,7 @@ impl LdRaid5 {
         let Some(progress) = guard.as_ref() else {
             return;
         };
-        let Some(sr) = progress
-            .targets_by_set
-            .get(set_idx)
-            .and_then(|o| o.as_ref())
-        else {
+        let Some(sr) = progress.filling(set_idx) else {
             return;
         };
         if !sr.takes_writes_to(strip_base / self.strip_bytes) {

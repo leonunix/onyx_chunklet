@@ -8,7 +8,7 @@
 //! after `open_with_missing`), and a physically-returning disk has had no online
 //! way back short of `chunklet-init --force` (destroy + rebuild the whole pool).
 //!
-//! Two operations close it, both online:
+//! These operations close it, all of them online:
 //!
 //! - [`Pool::reintegrate_wipe`] — a returned disk rejoins by being WIPED and
 //!   re-admitted with a FRESH `PdId` that REUSES the tombstone's pool slot
@@ -16,6 +16,8 @@
 //!   quorum drift by construction, no schema change. The returned disk's stale
 //!   contents are discarded by the wipe (never trusted, never reverse-
 //!   reconciled); [`Pool::rebalance`] refills the now-empty member afterward.
+//! - [`Pool::add_disk`] — a disk that is new to the pool. Also what a pool needs that is too
+//!   full, or not wide enough, to rebuild on the disks it has.
 //! - [`Pool::retire_failed_pd`] — for a disk that is gone for good: drop the
 //!   tombstone, re-dense the surviving seqs to `[0, count-1)`, and shrink
 //!   `pool_pd_count` so `open_with_missing`'s quorum tracks the smaller pool.
@@ -29,7 +31,8 @@
 //! wipe a disk whose old `PdId` is still referenced by any live descriptor; it
 //! first `rebuild_ld`s every such LD to migrate the member onto a spare (making
 //! the old `PdId` unreferenced), and only then wipes. It never reduces a
-//! degraded set's redundancy.
+//! degraded set's redundancy. Where the pool has no room for that without the disk, it is
+//! wiped first, once it is clear that nothing on it is needed (`replace_first`).
 //!
 //! # Concurrency / crash-safety
 //!
@@ -43,9 +46,10 @@
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::RawDevice;
+use crate::ld::descriptor::LdDescriptor;
 use crate::pool::view::BitmapEdits;
 use crate::pool::{PdHealth, Pool};
-use crate::types::{LdId, PdId};
+use crate::types::{LdId, LdMember, PdId, RaidLevel};
 
 #[derive(Clone, Debug)]
 pub struct ReintegrateReport {
@@ -131,15 +135,30 @@ impl Pool {
         for ld_id in &affected {
             // rebuild_ld migrates the Failed member onto a spare on a healthy PD,
             // rewriting the descriptor so it no longer names old_pd_id.
-            self.rebuild_ld(*ld_id)?;
-            rebuilt_lds.push(*ld_id);
+            match self.rebuild_ld(*ld_id) {
+                Ok(_) => rebuilt_lds.push(*ld_id),
+                // The disk itself is the room that is missing.
+                Err(ChunkletError::NoRoom(_)) => {
+                    let (new_pd_id, reused_seq) = self.replace_first(raw, old_pd_id)?;
+                    return Ok(ReintegrateReport {
+                        new_pd_id,
+                        replaced_pd_id: old_pd_id,
+                        reused_seq,
+                        rebuilt_lds: affected,
+                        referenced_members_blocking,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         // ---- Replace-in-place under manifest_lock: wipe + admit a fresh PdId at
         // the same seq; pool_pd_count unchanged. The rebuilds took a while, so
         // look again at what is about to be wiped.
         let _commit = self.manifest_lock.lock();
+        self.check_is_still(&raw, old_pd_id)?;
         self.check_failed_tombstone(old_pd_id)?;
+        self.check_nothing_moves_onto(old_pd_id)?;
         // A leftover (e.g. unrecoverable set, or a Plain/Raid0 member with no
         // redundancy) must NOT be wiped — that would be data loss.
         if self
@@ -223,6 +242,124 @@ impl Pool {
             reused_seq: seq,
             rebuilt_lds,
             referenced_members_blocking,
+        })
+    }
+
+    /// For a pool that is too full to rebuild without the returned disk: add it as a new PD
+    /// next to the one it was, move the members there, and retire the old one. What was on
+    /// it is not needed for that, or it is not touched. Returns the new PD and its seq.
+    fn replace_first(&self, raw: RawDevice, old_pd_id: PdId) -> ChunkletResult<(PdId, u32)> {
+        let new_pd_id = {
+            // Held until the disk is wiped: no other PD is given up in between.
+            let commit = self.manifest_lock.lock();
+            self.check_is_still(&raw, old_pd_id)?;
+            self.check_failed_tombstone(old_pd_id)?;
+            self.check_nothing_moves_onto(old_pd_id)?;
+            self.check_spareable(old_pd_id)?;
+            let spare_pct = self.spare_pct_of_a_survivor()?;
+            let backend = self.state.read().pds.values().next().map(|pd| pd.backend());
+            if let Some(backend) = backend {
+                backend.unregister_pd(old_pd_id)?;
+            }
+            // A handle of the old PD would write into the new one.
+            {
+                let mut s = self.state.write();
+                s.pds.remove(&old_pd_id);
+                s.returned.remove(&old_pd_id);
+            }
+            self.add_pd(raw, spare_pct, Some(old_pd_id), &commit)?
+        };
+        tracing::warn!(
+            "the pool has no room to rebuild PD {old_pd_id} without its disk: that is PD \
+             {new_pd_id} now, and the rebuild goes on there"
+        );
+        for ld_id in self.lds_on(old_pd_id) {
+            self.rebuild_ld(ld_id).map_err(|e| {
+                ChunkletError::Invariant(format!(
+                    "the disk was added as PD {new_pd_id}, but the rebuild onto it failed, so \
+                     PD {old_pd_id} has to be retired later: {e}"
+                ))
+            })?;
+        }
+        self.retire_failed_pd(old_pd_id)?;
+        let s = self.state.read();
+        let entry = s.pd_list.iter().find(|entry| entry.pd_id == new_pd_id);
+        let seq = entry.map(|entry| entry.pd_seq);
+        Ok((new_pd_id, seq.expect("a PD of the pool is listed")))
+    }
+
+    /// Whether the disk about to be wiped is what it was at the start. Of two calls for a disk
+    /// that is attached, neither locks the other out: the first may have wiped it and put it
+    /// to use as another PD by now. The caller holds `manifest_lock`.
+    fn check_is_still(&self, raw: &RawDevice, pd_id: PdId) -> ChunkletResult<()> {
+        let attached = self.attached_pd(raw).filter(|id| *id != pd_id);
+        let on_disk = crate::ops::probe_pool_and_pd_id(raw)?;
+        if attached.is_none() && on_disk == Some((self.pool_id, pd_id)) {
+            return Ok(());
+        }
+        let now = attached.or(on_disk.map(|(_, id)| id)).map(|id| format!("PD {id}"));
+        Err(ChunkletError::Invariant(format!(
+            "reintegrate: the disk of PD {pd_id} was wiped meanwhile, it is {} now",
+            now.unwrap_or("blank".into())
+        )))
+    }
+
+    /// Whether all data that has a copy on the failed `pd_id` is there without it.
+    fn check_spareable(&self, pd_id: PdId) -> ChunkletResult<()> {
+        for ld in self.list_lds() {
+            let n = ld.set_size as usize;
+            let on_it = |set: &&[LdMember]| set.iter().any(|m| m.pd == pd_id);
+            let lost = |set: &[LdMember]| set.iter().filter(|m| self.is_lost(m)).count();
+            let can_lose = match ld.raid_level {
+                RaidLevel::Plain | RaidLevel::Raid0 => 0,
+                level => level.tolerance(n),
+            };
+            if ld.members.chunks(n).filter(on_it).any(|set| lost(set) > can_lose) {
+                return Err(ChunkletError::Invariant(format!(
+                    "PD {pd_id} may have the last good data of LD {}; refusing to wipe it",
+                    ld.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn lds_on(&self, pd_id: PdId) -> Vec<LdId> {
+        let s = self.state.read();
+        let on_it = |ld: &&LdDescriptor| ld.members.iter().any(|m| m.pd == pd_id);
+        s.ld_list.lds.iter().filter(on_it).map(|ld| ld.id).collect()
+    }
+
+    fn spare_pct_of_a_survivor(&self) -> ChunkletResult<u8> {
+        let s = self.state.read();
+        let mut healthy = s.pds.iter().filter(|(id, _)| !s.failed_pds().contains(id));
+        let survivor = healthy.next().map(|(_, pd)| pd.with_body(|body| body.spare_pct));
+        survivor.ok_or_else(|| ChunkletError::Invariant("the pool has no healthy PD".into()))
+    }
+
+    /// Add the disk `raw`, whatever is on it, to a pool that runs. It gets the share of
+    /// spares that the others have. A rebuild that had no room can go on then, and
+    /// [`Pool::rebalance`] moves data there.
+    pub fn add_disk(&self, raw: RawDevice) -> ChunkletResult<PdId> {
+        let known = crate::ops::probe_pool_and_pd_id(&raw)?.filter(|(pool_id, pd_id)| {
+            *pool_id == self.pool_id && self.pd_health(*pd_id).is_some()
+        });
+        if let Some(pd_id) = self.attached_pd(&raw).or(known.map(|(_, pd_id)| pd_id)) {
+            return Err(ChunkletError::Config(format!(
+                "{} is PD {pd_id} of this pool; if that has failed, use `reintegrate`",
+                raw.path().display()
+            )));
+        }
+        self.add_pd(raw, self.spare_pct_of_a_survivor()?, None, &self.manifest_lock.lock())
+    }
+
+    /// A worker that is slow to see that `pd_id` failed still has a handle of it, and would
+    /// write into what is on the disk after it was wiped. The caller holds `manifest_lock`.
+    fn check_nothing_moves_onto(&self, pd_id: PdId) -> ChunkletResult<()> {
+        self.move_onto(pd_id).map_or(Ok(()), |(ld_id, _)| {
+            Err(ChunkletError::Invariant(format!(
+                "reintegrate: members of LD {ld_id} are still being put on PD {pd_id}; try again"
+            )))
         })
     }
 

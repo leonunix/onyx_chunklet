@@ -289,7 +289,7 @@ impl FaultReporter {
 /// serial direct-PD read surface (`RawDevice::read_loop` / `PhysicalDisk`
 /// read-fault hook), `Io` is what `UringBackend` / the write fault harness
 /// produce. NEVER absorb `Crc` (silent corruption MUST surface), nor structural
-/// errors (`Invariant` / `Format` / `WriteRedundancyExceeded` / `NoSpace` /
+/// errors (`Invariant` / `Format` / `WriteRedundancyExceeded` / `NoRoom` /
 /// `Unsupported` / `PoolLocked` / `PoolMismatch` / `NoValidSuperblock` /
 /// `Config`) — those are bugs or capacity walls, not a recoverable member IO
 /// fault, and reconstructing over them would mask the real defect.

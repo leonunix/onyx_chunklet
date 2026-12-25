@@ -28,28 +28,32 @@ mod disk;
 mod drain;
 mod fsck;
 mod ld_ops;
+mod migrate;
 mod open;
+mod pace;
 mod placement;
 mod rebalance;
 mod rebuild;
 mod reintegrate;
+mod room;
 mod scrub;
 mod view;
 
-pub use backfill::{DEFAULT_REBUILD_WORKERS, MAX_REBUILD_WORKERS};
 pub use cpg::{CpgDescriptor, CpgList, CpgSpec};
 pub use disk::{AutoRecoverReport, LdRecoverReport, PdSpareRebalance, SpareRebalanceReport};
 pub use drain::DrainReport;
 pub use fsck::FsckReport;
 pub use ld_ops::{set_unlocked_healthy_reads, unlocked_healthy_reads_enabled, LdSpec};
+pub use pace::{RecoveryPriority, RecoveryStatus, RecoveryWork};
 pub use rebalance::{RebalanceOptions, RebalanceReport};
 pub use rebuild::RebuildReport;
 pub use reintegrate::ReintegrateReport;
+pub use room::RecoveryRoom;
 pub use scrub::{ScrubMismatch, ScrubMismatchKind, ScrubReport};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::{Mutex, RwLock};
@@ -94,7 +98,8 @@ pub struct Pool {
     /// No change of the pool's lists goes to disk below this generation; see
     /// [`view`].
     min_view_gen: AtomicU64,
-    rebuild_workers: AtomicUsize,
+    pace: pace::Pace,
+    keep_recovery_room: AtomicBool,
     /// Where LD IO reports a member that failed it. An LD write that absorbs a
     /// member EIO via inline degrade (`crate::ld::degrade`) best-effort sends the
     /// failed member to `suspect_rx`; onyx's isolation reactor drains
@@ -179,7 +184,30 @@ pub(crate) fn new_rebuild_cell() -> RebuildCell {
 /// to such a set write-forwards the reconstructed strip to the shadow for
 /// stripes below the set's cursor (see `SetRebuild::cursor`).
 pub(crate) struct RebuildProgress {
+    pub work: RecoveryWork,
     pub targets_by_set: Vec<Option<SetRebuild>>,
+    /// The workers give up what they are at. What is filled is still committed.
+    pub stop: AtomicBool,
+    /// Of the shadows, not filled yet.
+    pub bytes_left: AtomicU64,
+}
+
+impl RebuildProgress {
+    pub fn new(work: RecoveryWork, targets_by_set: Vec<Option<SetRebuild>>) -> Self {
+        Self {
+            work,
+            targets_by_set,
+            stop: AtomicBool::new(false),
+            bytes_left: AtomicU64::new(0),
+        }
+    }
+
+    /// The new members of the set, while they are not yet its members. A foreground write
+    /// to the set has to take care of them.
+    pub fn filling(&self, set_idx: usize) -> Option<&SetRebuild> {
+        let set = self.targets_by_set.get(set_idx)?.as_ref()?;
+        (!set.committed.load(Ordering::Relaxed)).then_some(set)
+    }
 }
 
 pub(crate) struct SetRebuild {
@@ -188,18 +216,31 @@ pub(crate) struct SetRebuild {
     /// advanced by the worker under the shared stripe lock.
     pub cursor: AtomicU64,
     pub shadows: Vec<ShadowTarget>,
+    /// Members of the set without good data. Not all of them need to have a shadow: there
+    /// can be too little room.
+    lost: usize,
+    /// The shadows are members now. Changes under `io_lock.write()`.
+    pub committed: AtomicBool,
     /// A foreground write did not reach a shadow, or see [`LdRuntime::has_wrong_data`].
     /// The set is not forwarded to any more, and must not be committed.
     pub failed: AtomicBool,
 }
 
 impl SetRebuild {
-    pub fn new(shadows: Vec<ShadowTarget>) -> Self {
+    pub fn new(shadows: Vec<ShadowTarget>, lost: usize) -> Self {
         Self {
             cursor: AtomicU64::new(0),
             shadows,
+            lost,
+            committed: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         }
+    }
+
+    /// How many members the set has lost, if this replaces any of them.
+    pub fn lost(&self) -> usize {
+        let replaces_lost = self.shadows.iter().any(|s| s.copy_source.is_none());
+        if replaces_lost { self.lost } else { 0 }
     }
 
     /// Whether a foreground write to stripe `n` has to go to the shadows too. The caller
@@ -289,8 +330,7 @@ impl LdRuntime {
     /// good data until then.) The caller holds `io_lock.write()`, as does a commit.
     pub fn has_wrong_data(&self, set_idx: usize) {
         let progress = self.rebuild.read();
-        let set = progress.as_ref().and_then(|p| p.targets_by_set.get(set_idx)?.as_ref());
-        if let Some(sr) = set {
+        if let Some(sr) = progress.as_ref().and_then(|p| p.filling(set_idx)) {
             sr.failed.store(true, Ordering::Relaxed);
         }
     }
@@ -504,7 +544,8 @@ impl Pool {
             manifest_lock: Mutex::new(()),
             me: me.clone(),
             min_view_gen: AtomicU64::new(min_view_gen),
-            rebuild_workers: AtomicUsize::new(backfill::DEFAULT_REBUILD_WORKERS),
+            pace: pace::Pace::new(),
+            keep_recovery_room: AtomicBool::new(true),
             faults,
             suspect_rx,
             lock_group_overrides,
@@ -590,17 +631,6 @@ impl Pool {
         Some(runtime.unlocked_reads.swap(unlocked, Ordering::Relaxed))
     }
 
-    /// How many sets a rebuild works on at the same time. A running one follows within
-    /// the time that a set takes, so this also slows one down.
-    pub fn set_rebuild_workers(&self, workers: usize) {
-        let workers = workers.clamp(1, backfill::MAX_REBUILD_WORKERS);
-        self.rebuild_workers.store(workers, Ordering::Relaxed);
-    }
-
-    pub fn rebuild_workers(&self) -> usize {
-        self.rebuild_workers.load(Ordering::Relaxed)
-    }
-
     /// `Failed` for a PD that is marked so, or that was not there at the open.
     pub fn pd_health(&self, id: PdId) -> Option<PdHealth> {
         self.state.read().pd_health.get(&id).copied()
@@ -638,7 +668,18 @@ impl Pool {
     /// entry. Works on a degraded pool: missing and failed PDs keep their entry,
     /// and the new PD takes a seq none of them uses.
     pub fn admit(&self, raw: RawDevice, cfg: PoolConfig) -> ChunkletResult<PdId> {
-        let _commit = self.manifest_lock.lock();
+        self.add_pd(raw, cfg.spare_pct, None, &self.manifest_lock.lock())
+    }
+
+    /// [`Pool::admit`]. `given_up` is a failed PD that will not come back: its disk is what
+    /// is added. The last argument is the guard of `manifest_lock`.
+    fn add_pd(
+        &self,
+        raw: RawDevice,
+        spare_pct: u8,
+        given_up: Option<PdId>,
+        _commit: &parking_lot::MutexGuard<'_, ()>,
+    ) -> ChunkletResult<PdId> {
         // A newly admitted PD becomes a live pool member — lock it too so no
         // other process can grab the same device out from under us.
         lock_devices_exclusive(std::slice::from_ref(&raw))?;
@@ -651,8 +692,11 @@ impl Pool {
             pd_seq: new_pd_seq,
             flags: 0,
         });
+        for entry in view.pd_list.iter_mut().filter(|entry| Some(entry.pd_id) == given_up) {
+            entry.flags |= view::RECORDED;
+        }
 
-        let new_pd = self.commit_new_pd(raw, new_pd_id, &view, cfg.spare_pct)?;
+        let new_pd = self.commit_new_pd(raw, new_pd_id, &view, spare_pct)?;
         // Inherit the backend from any existing PD so the new member
         // matches the rest of the pool's IO discipline.
         if let Some(existing_pd) = self.state.read().pds.values().next() {

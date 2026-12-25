@@ -151,6 +151,9 @@ offset 1 MiB       : 第一个 chunklet 起始
   `LdRuntime::has_wrong_data`：正在重建的那个 set 已经从它算出来的也是错的，整个 set 重来。
   只是漏写的成员不用：漏写之前读到的都是好的，漏掉的那次写已经转发给新成员。
 - **已经填好的 set 一定要提交**，后面的 set 出错也一样：数据来源的盘可能刚坏，新成员就是唯一的好副本。
+- **坏盘期间写也必须按批**（`raid6/batched.rs`）：缺成员或正在重建的 set 和别的一起批量写，新成员也在同一批里
+  转发（`r6_write_forward`，先转发再看写的结果）。曾经整批退回一条一条写：一批 40~200 ms，期间一直持
+  着范围锁，要重算坏盘数据的读全在等。
 - **drain 直接拷贝成员自己的数据**（`ShadowTarget::copy_source`），读不出来才用校验重算：write hole 之后
   校验可能对不上，重算会毁掉好数据。
 - **scrub 标 `Bad` 前先看这个 set 还缺不缺得起**（`commit_bad_marks`，每扫完一个 set 就标，和写路径一样在
@@ -240,13 +243,35 @@ Anvin 体系下成立——也就是说必须 encode/decode/RMW 全部用 Anvin�
   alloc，只在 rebuild 时用。
 - spare 选取优先级（HPE 同款）：同 PD 类型 → 同 HA 域 → 同 NUMA → 全局 free。
 - 选位置在 `src/pool/placement.rs`：先挑最空的盘，挑不下去再用最大流（`plan_tight`）。池小而满时前者会
-  失败：10 块盘的 6+2，坏一块后每个 set 只剩两块盘可选。
-- 重建在 `src/pool/backfill.rs`：`Pool::set_rebuild_workers` 个线程各填一个 set，每批 256 KiB，批内持
-  `io_lock.read()` + stripe lock，批间全放掉。发起重建的线程每 10 s 把填好的 set 一起提交，**单次提交必须
-  原子**。提交时在 LD **当前**的描述符上替换成员（`with_moved_members`），不能用重建开始时的那份：
+  失败：10 块盘的 6+2，坏一块后每个 set 只剩两块盘可选。LD 是一个接一个重建的，所以规划时要把其他 LD
+  还没地方放的成员一起算（`Waiting`），否则前面的 LD 会占掉后面唯一能去的盘。
+- 放不下的成员不能拖住别的：能放的照样重建，最后才报 `NoRoom`；丢得太多的 set 也一样。地方不够时，已经丢到
+  上限的 set（`urgent`）每个先放一个，再管其余的。还没地方放的坏成员占着它自己的盘：同 set 的其他成员不能
+  放到那块盘上。写失败过的盘最后单独搬一次，免得它一失败，别的也跟着停。
+- drain 相反：先查全部放得下才开始搬（`Room::homeless`），否则搬几个小时盘还是拔不走。
+- 重建、drain、rebalance 是同一套搬成员的流程（`src/pool/migrate.rs` 的 `move_members`），只有"哪些成员搬到
+  哪"不同。拷贝在 `src/pool/backfill.rs`：每个线程各填一个 set，每批 256 KiB，批内持
+  `io_lock.read()` + stripe lock，批间全放掉。发起的线程每 10 s 把填好的 set 一起提交，**单次提交必须
+  原子**。提交时在 LD **当前**的描述符上替换成员（`with_moved_members`），不能用开始时的那份：
   中途扩过容的 LD 会被截回去。
-- 没有自动限速，速度只由线程数决定。读不出来的成员：RAID6 改用另一份校验并上报 suspect；冗余不够的
-  set 跳过，其他 set 继续，最后报错。
+- 每个 LD 同时只有一次搬迁（rebuild cell 就是锁）。重建不等 rebalance：它先让全池的 rebalance 停下
+  （`stop_rebalances`），已填好的照样提交。被停的那次返回错误，由上层再起。碰上另一次重建则等它结束，再按
+  那时还缺的规划（`wait_for_its_end`）：恢复期间把盘加回来（`reintegrate_wipe`）靠的就是这个。
+- **给前台让路只靠线程数**（`src/pool/pace.rs`）：每批之前问一次能有几个线程跑。没有用户 IO 时全速（32 个）；
+  有的话按 `RecoveryPriority`：低 1 / 中 8 / 高 32，再坏一块盘就丢数据的 set 一律 32，rebalance 一律 1。
+  永远不会是 0。**不看前台延迟**：缓冲写满或盘快坏了也会让延迟变高，跟着它退让就永远追不上。用户 IO 数由
+  上层给（`set_user_io_count`），不给就当没有前台。
+- 读不出来的成员：RAID6 改用另一份校验并上报 suspect；冗余不够的 set 跳过，其他 set 继续，最后报错。
+- **分配保底**（`src/pool/room.rs`）：`create_ld` / `extend_ld` 先规划，再逐块盘假设它坏了、用最大流看它的成员
+  （加上已经丢的）放不放得进其余的盘，放不进就 `NoRoom`，并说还能加几行。`spare_pct` 保证不了这件事：它按盘的
+  容量算，重建要的是坏盘上的用量。和池一样宽的 set 本来就只能等新盘，不参与判断。
+  `set_keep_recovery_room(false)` 关掉。rebalance 也不准把它用掉（`keeps_recovery_room`）。
+- **擦盘或标 `DRAINED` 之前，先看有没有搬迁正往这块盘上写**（`Pool::move_onto`，在 `manifest_lock` 下查）：
+  没提交的新成员不在列表里，只查列表会漏掉。
+- **擦盘前还要在 `manifest_lock` 下确认它仍是原来那块 PD**（`check_is_still`）。盘还挂着时池子自己拿着锁，
+  两个同时进来的 `reintegrate_wipe` 谁也挡不住谁：前一个已经擦完并放上新数据，后一个再擦就是丢数据。
+- **池满了也要能恢复**：`add_disk` 加一块新盘后重建就有地方了；坏盘自己回来而别处放不下时，
+  `reintegrate_wipe` 先把它当新盘加进来，重建过去，再退役旧身份（`replace_first`）。前提是它上面没有最后一份好数据。
 - crash mid-rebuild：通过 chunklet `generation` 字段判断，rebuild 写入 `gen+1`，旧
   数据 `gen`，启动时 chunklet header gen < superblock 记录的 target gen → 重新
   rebuild 这个 chunklet。

@@ -301,6 +301,7 @@ fn extend_pool_full_returns_config_error() {
     // → fails distinct-PD allocator preflight.
     let dir = TempDir::new().unwrap();
     let (pool, _) = make_extend_pool(&dir, 4);
+    pool.set_keep_recovery_room(false);
     let id = pool.create_ld(LdSpec::mirror(2, 4, 3, 0)).unwrap();
     let err = pool.extend_ld(id, 5).err().unwrap();
     assert!(

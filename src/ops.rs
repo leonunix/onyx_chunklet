@@ -5,12 +5,13 @@
 //! these snapshots stay string/number based and are easy to serialize.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::error::{ChunkletError, ChunkletResult};
-use crate::io::RawDevice;
+use crate::io::{AlignedBuf, RawDevice};
 use crate::metrics::{PdOperationalState, PoolMetrics};
 use crate::pool::{AutoRecoverReport, LdRecoverReport};
 use crate::types::{
@@ -330,6 +331,39 @@ pub fn probe_pool_and_pd_id(raw: &RawDevice) -> ChunkletResult<Option<(PoolId, P
         }
     }
     other_version.map_or(Ok(None), Err)
+}
+
+/// Open a disk that is to be erased and added to a pool ([`Pool::add_disk`]). Refuses one
+/// that is mounted or otherwise in use, and without `force` one that is not blank.
+pub fn open_new_disk(path: &Path, force: bool) -> ChunkletResult<RawDevice> {
+    let refuse = |reason: String| {
+        Err(ChunkletError::Device {
+            path: path.to_path_buf(),
+            reason,
+        })
+    };
+    // For a block device this fails while the kernel has it or a partition of it in use.
+    let exclusive = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(path);
+    if let Err(e) = exclusive {
+        return refuse(format!("not free to use: {e}"));
+    }
+    let raw = RawDevice::open(path)?;
+    if force {
+        return Ok(raw);
+    }
+    if let Some((pool_id, pd_id)) = probe_pool_and_pd_id(&raw)? {
+        return refuse(format!("belongs to pool {pool_id}, as PD {pd_id}"));
+    }
+    // Partition tables, file systems and the like begin or end here.
+    let len = PD_RESERVED_BYTES.min(raw.size() / 2);
+    let mut buf = AlignedBuf::new(len as usize)?;
+    for offset in [0, raw.size() - len] {
+        raw.read_at(buf.as_mut_slice(), offset)?;
+        if let Some(at) = buf.as_slice().iter().position(|b| *b != 0) {
+            return refuse(format!("not blank, there is data at {}", offset + at as u64));
+        }
+    }
+    Ok(raw)
 }
 
 fn probe_device(path: &Path) -> DeviceProbe {

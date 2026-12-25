@@ -231,7 +231,7 @@ impl Pool {
 
     /// The redundant LDs, those that can lose the fewest further members first. Of
     /// equal ones the quickest to rebuild is first: a large LD takes hours.
-    fn recovery_order(&self) -> Vec<LdId> {
+    pub(super) fn recovery_order(&self) -> Vec<LdId> {
         let lds = self.state.read().ld_list.lds.clone();
         let mut order: Vec<(usize, usize, LdId)> = lds
             .iter()

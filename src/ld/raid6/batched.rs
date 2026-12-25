@@ -9,14 +9,15 @@ use crate::io::AlignedBuf;
 use crate::write_path as wp;
 use std::time::Instant;
 
-/// Which healthy-set write path a batched segment takes. Degraded segments
-/// never reach here — [`LdRaid6::write_many_batched`] bails the whole batch to
-/// the serial `write_at` path, which owns the reconstruct plumbing.
+/// Which write path a batched segment takes. A set that lost members, or whose
+/// members move, is written in the same batch, as `Full` or `Rw`.
 #[derive(Clone, Copy)]
 enum Kind6 {
     Full,
     Pdw,
     Rw,
+    /// Both parities are gone, and nothing else is.
+    DataOnly,
 }
 
 /// One planned stripe segment of a batched `write_many_at`. Owns the scratch
@@ -30,6 +31,7 @@ enum Kind6 {
 struct Seg6<'a> {
     set_idx: usize,
     strip_base: u64,
+    data_per_set: usize,
     kind: Kind6,
     /// (data_pos, in_strip_off, new_data) per modified position, stripe order.
     mods: Vec<(usize, u64, &'a [u8])>,
@@ -51,6 +53,24 @@ struct Seg6<'a> {
     old_data: Vec<AlignedBuf>,
     /// Rw only: K full new-data strips, parity recomputed from them.
     new_strips: Vec<AlignedBuf>,
+    /// Rw only: the lost members of the set, if the old data of one of them is
+    /// needed. All other data strips are read then, and the parity to compute it.
+    lost: Vec<usize>,
+}
+
+/// Whether `mods`, which do not overlap, leave nothing of the old strip at `pos`.
+fn is_overwritten(mods: &[(usize, u64, &[u8])], pos: usize, strip: usize) -> bool {
+    let new = mods.iter().filter(|(p, _, _)| *p == pos);
+    new.map(|(_, _, data)| data.len()).sum::<usize>() == strip
+}
+
+impl Seg6<'_> {
+    /// What the write changes: position in the set, offset in the strip, new data.
+    fn strips(&self) -> impl Iterator<Item = (usize, u64, &[u8])> {
+        let k = self.data_per_set;
+        let parity = [(k, 0, self.p.as_slice()), (k + 1, 0, self.q.as_slice())];
+        self.mods.iter().copied().chain(parity)
+    }
 }
 
 impl LdRaid6 {
@@ -60,9 +80,14 @@ impl LdRaid6 {
     /// cross-PD read submit + a single write submit under one stripe-lock
     /// acquisition. Merging turns the flusher's dense sub-stripe units into
     /// zero-RMW full-stripe writes and eliminates the old duplicate-stripe
-    /// serial fallback. Bails the whole batch to the serial `write_at` loop only
-    /// for a degraded set (which needs reconstruct reads) or a byte-overlapping
-    /// stripe (two ops writing the same bytes — last-writer-wins for safety).
+    /// serial fallback. Bails the whole batch to the serial `write_at` loop for
+    /// a byte-overlapping stripe (two ops writing the same bytes —
+    /// last-writer-wins for safety), for a stripe whose parity is not reliable, for a
+    /// read that failed, and for a set that lost too many members.
+    ///
+    /// Not for a set that is degraded or rebuilt: after a disk failed that is most
+    /// batches, and one op at a time they took 40 ms each (up to 200 ms), with
+    /// the range locks held that the reads of the lost data wait for.
     pub(super) fn write_many_batched(&self, ops: &[(u64, &[u8])]) -> ChunkletResult<()> {
         for (offset, buf) in ops {
             self.ensure_aligned(*offset, buf.len())?;
@@ -91,8 +116,7 @@ impl LdRaid6 {
         }
         let mut by_stripe: std::collections::BTreeMap<u64, RawStripe> =
             std::collections::BTreeMap::new();
-        let mut serialize = false;
-        'outer: for (offset, buf) in ops {
+        for (offset, buf) in ops {
             let mut remaining = buf.len();
             let mut cursor = *offset;
             let mut buf_start = 0usize;
@@ -102,19 +126,6 @@ impl LdRaid6 {
                     - (addr.data_pos as u64 * self.strip_bytes + addr.in_strip_off);
                 let take = std::cmp::min(remaining as u64, stripe_remain) as usize;
                 let seg_buf = &buf[buf_start..buf_start + take];
-
-                // Degraded set → the serial path owns reconstruct reads.
-                // Rebuilding/rebalancing set → only the serial path write_forwards
-                // to the shadow (the batched path never does), so bail there to
-                // keep the shadow in sync below the cursor.
-                if !self.failed_data_positions(addr.set_idx).is_empty()
-                    || self.parity_p_failed(addr.set_idx)
-                    || self.parity_q_failed(addr.set_idx)
-                    || self.set_being_rebuilt(addr.set_idx)
-                {
-                    serialize = true;
-                    break 'outer;
-                }
 
                 let strip_base = addr.in_chunklet_off - addr.in_strip_off;
                 let key = self.stripe_key(addr.set_idx, strip_base);
@@ -145,15 +156,6 @@ impl LdRaid6 {
             }
         }
 
-        if serialize {
-            wp::add(&wp::R6_BATCH_SERIAL_BAILS, 1);
-            for (offset, buf) in ops {
-                self.write_at(*offset, buf)?;
-            }
-            wp::record_since(&wp::R6_TOTAL_NS, call_started);
-            return Ok(());
-        }
-
         // Phase 0b: one merged Seg6 per stripe. Verify the stripe's mods are
         // byte-disjoint (distinct sub-PBAs guarantee this; an overlap would mean
         // two ops writing the same bytes — bail to serial last-writer-wins for
@@ -173,7 +175,8 @@ impl LdRaid6 {
                 })
                 .collect();
             spans.sort_unstable_by_key(|(s, _)| *s);
-            if spans.windows(2).any(|w| w[0].1 > w[1].0) {
+            let mut lost = self.lost_members(raw.set_idx);
+            if spans.windows(2).any(|w| w[0].1 > w[1].0) || lost.len() > 2 {
                 wp::add(&wp::R6_BATCH_SERIAL_BAILS, 1);
                 for (offset, buf) in ops {
                     self.write_at(*offset, buf)?;
@@ -194,8 +197,17 @@ impl LdRaid6 {
                     seen[*p] = true;
                 }
             }
+            let being_rebuilt = self.set_being_rebuilt(raw.set_idx);
             let kind = if clean_full {
                 Kind6::Full
+            } else if self.parity_p_failed(raw.set_idx)
+                && self.parity_q_failed(raw.set_idx)
+                && !being_rebuilt
+            {
+                Kind6::DataOnly
+            } else if !lost.is_empty() || being_rebuilt {
+                // As in `write_one_stripe_segment`: does not need the old parity.
+                Kind6::Rw
             } else {
                 // Same PDW-vs-RW read-cost heuristic as `write_one_stripe_segment`,
                 // evaluated on the merged mods.
@@ -233,16 +245,21 @@ impl LdRaid6 {
                     .collect::<ChunkletResult<Vec<_>>>()?,
                 _ => Vec::new(),
             };
+            if lost.iter().all(|pos| *pos >= k || is_overwritten(&raw.mods, *pos, strip)) {
+                lost.clear();
+            }
             stripe_keys.push(key);
             segs.push(Seg6 {
                 set_idx: raw.set_idx,
                 strip_base: raw.strip_base,
+                data_per_set: k,
                 kind,
                 mods: raw.mods,
                 p: AlignedBuf::uninit(strip)?,
                 q: AlignedBuf::uninit(strip)?,
                 old_data,
                 new_strips,
+                lost,
             });
         }
 
@@ -292,8 +309,11 @@ impl LdRaid6 {
             return Err(e);
         }
 
-        // Phases 2+3. Every segment here is HEALTHY (degraded sets bailed to the
-        // serial `write_at` above), so each is its own redundancy group.
+        for seg in segs.iter_mut() {
+            self.r6_fill_in_lost(seg)?;
+        }
+
+        // Phases 2+3. Each segment is its own redundancy group.
         let results = if self.pipeline_eligible(&segs) {
             // Interleaved: compute one segment's P/Q, hand its strips to the
             // backend, and only then compute the next. The two-phase form below
@@ -312,6 +332,10 @@ impl LdRaid6 {
             wp::record_since(&wp::R6_WRITE_NS, computed_at);
             results
         };
+
+        // Before looking at the results: if one stripe failed, the new members still
+        // have to stay in step with the others.
+        self.r6_write_forward(&segs);
 
         // Absorption only looks at ops that failed or went to an out-of-date PD,
         // so rebuild the op list lazily: the all-Ok path is the overwhelming
@@ -337,6 +361,12 @@ impl LdRaid6 {
             total.saturating_duration_since(call_started).as_nanos() as u64,
         );
         Ok(())
+    }
+
+    /// The positions in the set whose member has no good data.
+    fn lost_members(&self, set_idx: usize) -> Vec<usize> {
+        let n = self.desc.set_size as usize;
+        (0..n).filter(|pos| !self.has_data(set_idx * n + pos)).collect()
     }
 
     fn has_out_of_date_member(&self, set_idx: usize) -> bool {
@@ -405,7 +435,7 @@ impl LdRaid6 {
         let strip_base = seg.strip_base;
         let strip = self.strip_bytes as usize;
         match seg.kind {
-            Kind6::Full => {}
+            Kind6::Full | Kind6::DataOnly => {}
             Kind6::Pdw => {
                 let Seg6 {
                     mods,
@@ -446,19 +476,32 @@ impl LdRaid6 {
             }
             Kind6::Rw => {
                 let Seg6 {
-                    mods, new_strips, ..
+                    mods,
+                    new_strips,
+                    p,
+                    q,
+                    lost,
+                    ..
                 } = &mut *seg;
-                for (pos, strip_buf) in new_strips.iter_mut().enumerate() {
+                let parity = self.parity_to_recover(lost);
+                let [p, q] = [p, q].map(|strip| std::slice::from_mut(strip));
+                let strips = new_strips.iter_mut().chain(p).chain(q);
+                for (pos, strip_buf) in strips.enumerate() {
                     // Fully-modified positions are filled from new data in the
                     // compute phase; every other position reads its base strip.
-                    let full_mod = mods
-                        .iter()
-                        .any(|(p, off, nd)| *p == pos && *off == 0 && nd.len() == strip);
-                    if full_mod {
+                    // Computing what a lost member held takes all the others.
+                    let is_read = if pos >= self.data_per_set {
+                        parity.contains(&pos)
+                    } else if lost.is_empty() {
+                        !is_overwritten(mods, pos, strip)
+                    } else {
+                        !lost.contains(&pos)
+                    };
+                    if !is_read {
                         continue;
                     }
                     let m = self.member_idx_data(set_idx, pos);
-                    let pd = self.members[m].as_ref().expect("healthy RW data PD");
+                    let pd = self.members[m].as_ref().expect("RW reads members that have data");
                     reads.push(StripRead {
                         pd: pd.clone(),
                         chunklet_index: self.desc.members[m].chunklet_index,
@@ -470,9 +513,19 @@ impl LdRaid6 {
         }
     }
 
+    /// Compute what the lost members held, where the new parity depends on it.
+    fn r6_fill_in_lost(&self, seg: &mut Seg6<'_>) -> ChunkletResult<()> {
+        let Seg6 { new_strips, p, q, lost, .. } = seg;
+        if lost.is_empty() {
+            return Ok(());
+        }
+        self.fill_in_lost_data(seg.set_idx, lost, new_strips, [p, q])
+    }
+
     /// Recompute the segment's P/Q from the read-phase results.
     fn r6_compute(&self, seg: &mut Seg6<'_>) {
         match seg.kind {
+            Kind6::DataOnly => {}
             Kind6::Full => {
                 // One pass over the data with P/Q held in vector registers.
                 // `encode_pq` writes rather than accumulates, so the strips are
@@ -526,37 +579,59 @@ impl LdRaid6 {
         }
     }
 
-    /// Append `seg`'s data + P + Q writes to the shared batch. Data payloads
-    /// borrow the caller's buffers; P/Q borrow the segment's computed scratch.
+    /// Append `seg`'s data + P + Q writes to the shared batch, except those of members
+    /// that are gone. Data payloads borrow the caller's buffers; P/Q borrow the
+    /// segment's computed scratch.
     fn r6_collect_writes<'s>(&self, seg: &'s Seg6<'s>, writes: &mut Vec<StripWrite<'s>>) {
-        let set_idx = seg.set_idx;
-        let strip_base = seg.strip_base;
-        for &(pos, off, nd) in &seg.mods {
-            let m = self.member_idx_data(set_idx, pos);
-            let pd = self.members[m].as_ref().expect("healthy write data PD");
+        for (pos, off, data) in seg.strips() {
+            let m = self.member_idx_data(seg.set_idx, pos);
+            let Some(pd) = &self.members[m] else { continue };
             writes.push(StripWrite {
                 pd: pd.clone(),
                 chunklet_index: self.desc.members[m].chunklet_index,
-                in_chunklet_off: strip_base + off,
-                data: nd,
+                in_chunklet_off: seg.strip_base + off,
+                data,
             });
         }
-        let pm = self.member_idx_p(set_idx);
-        let pdp = self.members[pm].as_ref().expect("healthy write P");
-        writes.push(StripWrite {
-            pd: pdp.clone(),
-            chunklet_index: self.desc.members[pm].chunklet_index,
-            in_chunklet_off: strip_base,
-            data: seg.p.as_slice(),
-        });
-        let qm = self.member_idx_q(set_idx);
-        let pdq = self.members[qm].as_ref().expect("healthy write Q");
-        writes.push(StripWrite {
-            pd: pdq.clone(),
-            chunklet_index: self.desc.members[qm].chunklet_index,
-            in_chunklet_off: strip_base,
-            data: seg.q.as_slice(),
-        });
+    }
+
+    /// [`Self::write_forward`] for a batch, in one submit: a new member that has its
+    /// copy of the stripe already gets what the old one gets, or would get.
+    fn r6_write_forward(&self, segs: &[Seg6<'_>]) {
+        let guard = self.rebuild.read();
+        let Some(progress) = guard.as_ref() else {
+            return;
+        };
+        let mut writes: Vec<StripWrite> = Vec::new();
+        let mut shadows = Vec::new();
+        for seg in segs {
+            let Some(set) = progress.filling(seg.set_idx) else { continue };
+            if !set.takes_writes_to(seg.strip_base / self.strip_bytes) {
+                continue;
+            }
+            for (pos, off, data) in seg.strips() {
+                for shadow in set.shadows.iter().filter(|shadow| shadow.pos_in_set == pos) {
+                    writes.push(StripWrite {
+                        pd: shadow.pd.clone(),
+                        chunklet_index: shadow.chunklet_index,
+                        in_chunklet_off: seg.strip_base + off,
+                        data,
+                    });
+                    shadows.push((set, seg.set_idx, shadow));
+                }
+            }
+        }
+        if writes.is_empty() {
+            return;
+        }
+        for (result, (set, set_idx, shadow)) in submit_strip_writes_detailed(&writes)
+            .iter()
+            .zip(shadows)
+        {
+            if let Err(e) = result {
+                set.forward_failed(set_idx, shadow, e);
+            }
+        }
     }
 }
 

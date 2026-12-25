@@ -483,7 +483,15 @@ fn raid6_try_read_many_healthy_is_identical_with_and_without_scratch() {
 
     let previous = onyx_chunklet::io::submit_scratch_enabled();
     onyx_chunklet::io::set_submit_scratch(false);
-    let off_before = onyx_chunklet::write_path_stats().rt_read_scratch;
+    // Reads of other tests that began before that still count.
+    let reads = || onyx_chunklet::write_path_stats().rt_read_scratch;
+    let mut off_before = reads();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if off_before == std::mem::replace(&mut off_before, reads()) {
+            break;
+        }
+    }
     check(true);
     check(false);
     assert_eq!(
@@ -1292,7 +1300,7 @@ fn raid6_write_many_batched_duplicate_stripe_serializes() {
 }
 
 #[test]
-fn raid6_write_many_batched_degraded_falls_back() {
+fn raid6_write_many_batched_degraded() {
     let dir = TempDir::new().unwrap();
     let (pool, _) = make_pool(&dir, 5);
     let id = pool.create_ld(LdSpec::raid6(3, 1, 1, 0)).unwrap();
@@ -1303,8 +1311,7 @@ fn raid6_write_many_batched_degraded_falls_back() {
     ld.write_at(0, &seed).unwrap();
     drop(ld);
 
-    // Reopen with D0's PD absent → degraded set; batched writes must bail to
-    // the serial reconstruct-write path.
+    // Reopen with D0's PD absent → degraded set.
     let desc = pool.find_ld(id).unwrap();
     let d0_pd = desc.members[0].pd;
     let mut pds = pds_map(&pool);

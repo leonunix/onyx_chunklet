@@ -1,12 +1,13 @@
-//! Phase B and C of an online rebuild: fill the new members of an LD and swap them in.
+//! Phase B and C of moving members of an LD ([`super::migrate`]): fill the new ones and
+//! swap them in.
 //!
-//! Several threads each fill the new members of one set at a time
-//! ([`Pool::set_rebuild_workers`]). Every batch takes `io_lock.read()` and the stripe
-//! locks that foreground writes take, and gives them back before the next one. The
-//! thread that called the rebuild commits the sets that are done.
+//! Several threads each fill the new members of one set at a time. Before every batch they
+//! ask how many of them may go on ([`super::pace`]). A batch takes `io_lock.read()` and the
+//! stripe locks that foreground writes take, and gives them back at its end. The thread that
+//! called the rebuild commits the sets that are done.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,8 +18,10 @@ use crate::io::{with_io_class, AlignedBuf, IoClass};
 use crate::ld::descriptor::LdDescriptor;
 use crate::ld::{LdMirror, LdRaid5, LdRaid6, ReconstructEngine};
 use crate::pd::PhysicalDisk;
+use crate::pool::migrate::Before;
+use crate::pool::pace::{RecoveryWork, MAX_WORKERS};
 use crate::pool::view::BitmapEdits;
-use crate::pool::{LdRuntime, PdHealth, Pool, RebuildProgress, SetRebuild};
+use crate::pool::{LdRuntime, PdHealth, Pool, RebuildProgress, SetRebuild, ShadowTarget};
 use crate::types::{ChunkletState, LdMember, PdId, RaidLevel};
 
 /// How many contiguous strips a single stripe-lock acquisition covers: one range
@@ -37,16 +40,15 @@ const MAX_FAILED_COPIES: u32 = 8;
 /// that is not committed yet.
 const COMMIT_INTERVAL: Duration = Duration::from_secs(10);
 
-const SPOILED: &str = "new members missed a write, or were filled from a bad chunklet";
+const SPOILED: &str = "new members missed a write, or were filled from a bad chunklet, or their \
+                       disk is drained";
 
-/// The most threads that [`Pool::set_rebuild_workers`] takes.
-pub const MAX_REBUILD_WORKERS: usize = 32;
-/// On ten NVMe disks (RAID6 6+2, 2026-12-24) that restores 1.8 GiB/s. Next to a load that
-/// saturates the engine it is 1.3 GiB/s, and the load loses a third of its throughput. With
-/// 32 workers it is 2.6 GiB/s there, and the load loses two thirds.
-pub const DEFAULT_REBUILD_WORKERS: usize = 8;
+const STOPPED: &str = "it was stopped";
 
-/// A rebuild that is planned and installed in `runtime`.
+/// How soon a worker that had to make room asks again.
+const TURN_INTERVAL: Duration = Duration::from_millis(20);
+
+/// A rebuild or a rebalance that is planned and installed in `runtime`.
 pub(super) struct Backfill<'a> {
     pool: &'a Pool,
     runtime: &'a LdRuntime,
@@ -56,8 +58,8 @@ pub(super) struct Backfill<'a> {
     pds: &'a BTreeMap<PdId, Arc<PhysicalDisk>>,
     progress: &'a RebuildProgress,
     engine: Box<dyn ReconstructEngine>,
-    /// The workers give up what they are at.
-    stop: AtomicBool,
+    /// A bit for each worker that is not done.
+    workers: AtomicU32,
 }
 
 /// Why a set was not filled.
@@ -73,16 +75,17 @@ impl<'a> Backfill<'a> {
     pub fn new(
         pool: &'a Pool,
         runtime: &'a LdRuntime,
-        desc: &'a LdDescriptor,
-        pds: &'a BTreeMap<PdId, Arc<PhysicalDisk>>,
-        pd_health: &BTreeMap<PdId, PdHealth>,
+        before: &'a Before,
         progress: &'a RebuildProgress,
     ) -> ChunkletResult<Self> {
+        let Before { desc, pds, .. } = before;
+        let healthy: BTreeMap<PdId, PdHealth> =
+            pds.keys().map(|pd_id| (*pd_id, PdHealth::Healthy)).collect();
         // A member that does not read here is a suspect too: a disk that hangs would hold
         // up every batch until it is isolated.
         macro_rules! open {
             ($ld:ty) => {{
-                let mut ld = <$ld>::open_with_health(desc.clone(), pds, pd_health)?;
+                let mut ld = <$ld>::open_with_health(desc.clone(), pds, &healthy)?;
                 let (locks, cell) = (runtime.stripe_locks.clone(), runtime.rebuild.clone());
                 ld.attach_shared(locks, cell, runtime.faults.clone());
                 Box::new(ld)
@@ -98,6 +101,9 @@ impl<'a> Backfill<'a> {
                 )))
             }
         };
+        let shadows = progress.targets_by_set.iter().flatten().map(|sr| sr.shadows.len() as u64);
+        let bytes = engine.stripes_per_chunklet() * engine.strip_bytes();
+        progress.bytes_left.store(shadows.sum::<u64>() * bytes, Ordering::Relaxed);
         Ok(Self {
             pool,
             runtime,
@@ -105,7 +111,7 @@ impl<'a> Backfill<'a> {
             pds,
             progress,
             engine,
-            stop: AtomicBool::new(false),
+            workers: AtomicU32::new(0),
         })
     }
 
@@ -117,9 +123,7 @@ impl<'a> Backfill<'a> {
     /// be the only good copy by now, if the disk that they were read from is what failed.
     ///
     /// Committing as it goes lets `migrating_chunklets` fall over the hours that this
-    /// can take, and a crash keeps what is committed. The rebuild cell lists those sets
-    /// until the end, so a foreground write to one may write the same bytes to the
-    /// same chunklet twice, as the member and as the shadow. That is harmless.
+    /// can take, and a crash keeps what is committed.
     pub fn run(&self, new_desc: &LdDescriptor, set_committed: &mut [bool]) -> ChunkletResult<()> {
         // The members that were healthy at the start, and the new ones.
         let live = self.live(self.desc.members.iter().chain(&new_desc.members));
@@ -128,7 +132,8 @@ impl<'a> Backfill<'a> {
 
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<ChunkletResult<usize>>();
-            for worker in 0..MAX_REBUILD_WORKERS.min(todo.len()) {
+            for worker in 0..MAX_WORKERS.min(todo.len()) {
+                self.workers.fetch_or(1 << worker, Ordering::Relaxed);
                 let tx = tx.clone();
                 let (live, todo, next) = (&live, &todo, &next);
                 let spawned = std::thread::Builder::new()
@@ -136,6 +141,7 @@ impl<'a> Backfill<'a> {
                     .spawn_scoped(scope, move || self.work(worker, live, todo, next, &tx));
                 // The others do its share.
                 if let Err(e) = spawned {
+                    self.workers.fetch_and(!(1 << worker), Ordering::Relaxed);
                     if worker == 0 {
                         return Err(e.into());
                     }
@@ -145,12 +151,12 @@ impl<'a> Backfill<'a> {
             drop(tx);
 
             let mut done = Vec::new();
-            let mut commit_at = Instant::now() + COMMIT_INTERVAL;
+            let mut commit_at = Instant::now() + self.commit_interval();
             let mut result = Ok(());
             let mut commit = |done: &mut Vec<usize>| {
                 let res = self.commit_sets(new_desc, done, set_committed);
                 if res.is_err() {
-                    self.stop.store(true, Ordering::Relaxed);
+                    self.progress.stop.store(true, Ordering::Relaxed);
                 }
                 res
             };
@@ -164,26 +170,24 @@ impl<'a> Backfill<'a> {
                 }
                 if Instant::now() >= commit_at {
                     result = result.and(commit(&mut done));
-                    commit_at = Instant::now() + COMMIT_INTERVAL;
+                    commit_at = Instant::now() + self.commit_interval();
                 }
             }
             let last = commit(&mut done);
-            result.and(last)
+            // One that was stopped may have left sets that no worker came to.
+            result.and(last).and_then(|()| match todo.iter().all(|(i, _)| set_committed[*i]) {
+                true => Ok(()),
+                false => Err(self.broken(&STOPPED)),
+            })
         })
     }
 
-    /// Fill the new members of `set_idx`, for a caller that commits them itself.
-    pub fn fill_one(&self, set_idx: usize) -> ChunkletResult<()> {
-        let sr = self.progress.targets_by_set[set_idx].as_ref();
-        let sr = sr.expect("the set has targets");
-        let n = self.desc.set_size as usize;
-        let mut live = self.live(&self.desc.members[set_idx * n..][..n]);
-        live.extend(sr.shadows.iter().map(|s| s.pd.pd_id()));
-        let mut buf = batch_buf(&*self.engine)?;
-        match self.fill_set(&live, set_idx, sr, buf.as_mut_slice()) {
-            Ok(()) => Ok(()),
-            Err(Unfilled::Skip(e) | Unfilled::Stop(e)) => Err(e),
+    fn commit_interval(&self) -> Duration {
+        #[cfg(test)]
+        if self.pool.pace.commit_at_once.load(Ordering::Relaxed) {
+            return Duration::ZERO;
         }
+        COMMIT_INTERVAL
     }
 
     fn live<'m>(&self, members: impl IntoIterator<Item = &'m LdMember>) -> BTreeSet<PdId> {
@@ -203,29 +207,30 @@ impl<'a> Backfill<'a> {
         let mut buf = match batch_buf(&*self.engine) {
             Ok(buf) => buf,
             Err(e) => {
-                self.stop.store(true, Ordering::Relaxed);
+                self.progress.stop.store(true, Ordering::Relaxed);
+                self.workers.fetch_and(!(1 << worker), Ordering::Relaxed);
                 return drop(filled.send(Err(e)));
             }
         };
-        while !self.stop.load(Ordering::Relaxed) {
-            if worker >= self.pool.rebuild_workers() {
-                if next.load(Ordering::Relaxed) >= todo.len() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+        // The first sets are those in most need. None of them waits with a worker that waits.
+        let up_next = || todo.get(next.load(Ordering::Relaxed));
+        while let Some((_, sr)) = up_next() {
+            self.wait_for_turn(worker, self.is_urgent(sr), || up_next().is_none());
+            if self.progress.stop.load(Ordering::Relaxed) {
+                break;
             }
             let Some(&(set_idx, sr)) = todo.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                return;
+                break;
             };
             // A panic must not leave the LD with a rebuild that never ends.
-            let fill = || self.fill_set(live, set_idx, sr, buf.as_mut_slice());
+            let fill = || self.fill_set(worker, live, set_idx, sr, buf.as_mut_slice());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(fill));
             let res = match res.unwrap_or_else(|_| Err(Unfilled::Stop(self.broken(&"panic")))) {
                 Ok(()) => Ok(set_idx),
                 Err(Unfilled::Skip(e)) => {
                     tracing::error!(
-                        "online rebuild of LD {}: set {} stays without its lost members: {}",
+                        "{} of LD {}: the members of set {} stay as they are: {}",
+                        self.progress.work.as_str(),
                         self.desc.id,
                         set_idx,
                         e
@@ -233,23 +238,46 @@ impl<'a> Backfill<'a> {
                     Err(e)
                 }
                 Err(Unfilled::Stop(e)) => {
-                    self.stop.store(true, Ordering::Relaxed);
+                    self.progress.stop.store(true, Ordering::Relaxed);
                     Err(e)
                 }
             };
             // The receiver outlives the workers.
             let _ = filled.send(res);
         }
+        self.workers.fetch_and(!(1 << worker), Ordering::Relaxed);
+    }
+
+    /// Whether one more failed disk would destroy the set.
+    fn is_urgent(&self, sr: &SetRebuild) -> bool {
+        sr.lost() > 0 && sr.lost() >= self.desc.raid_level.tolerance(self.desc.set_size.into())
+    }
+
+    /// Wait until `worker` may go on, or `never_mind`, or all have to stop. Those with a
+    /// lower number go first, so that a set that one of them has begun is not left half done.
+    fn wait_for_turn(&self, worker: usize, urgent: bool, never_mind: impl Fn() -> bool) {
+        let first = |n: usize| {
+            let before = self.workers.load(Ordering::Relaxed) & ((1 << worker) - 1);
+            (before.count_ones() as usize) < n
+        };
+        while !first(self.pool.pace.workers(self.progress.work, urgent))
+            && !self.progress.stop.load(Ordering::Relaxed)
+            && !never_mind()
+        {
+            std::thread::sleep(TURN_INTERVAL);
+        }
     }
 
     fn broken(&self, why: &dyn std::fmt::Display) -> ChunkletError {
-        ChunkletError::Invariant(format!("online rebuild of LD {} aborted: {why}", self.desc.id))
+        let work = self.progress.work.as_str();
+        ChunkletError::Invariant(format!("{work} of LD {} aborted: {why}", self.desc.id))
     }
 
     /// Fill the new members of one set, `buf` at a time. Stops if a PD of `live` misses a
     /// write or fails.
     fn fill_set(
         &self,
+        worker: usize,
         live: &BTreeSet<PdId>,
         set_idx: usize,
         sr: &SetRebuild,
@@ -259,9 +287,11 @@ impl<'a> Backfill<'a> {
         let strip_bytes = self.engine.strip_bytes();
         let stripes = self.engine.stripes_per_chunklet();
         let batch = buf.len() as u64 / strip_bytes;
+        let urgent = self.is_urgent(sr);
         let mut failed_copies = 0;
         let mut s = 0u64;
         while s < stripes {
+            self.wait_for_turn(worker, urgent, || false);
             let n = batch.min(stripes - s);
             let base_off = s * strip_bytes;
             let buf = &mut buf[..(n * strip_bytes) as usize];
@@ -271,8 +301,8 @@ impl<'a> Backfill<'a> {
             // cursor advance.
             let keys: Vec<u64> = (s..s + n).map(|st| ((set_idx as u64) << 32) | st).collect();
             let _guards = self.runtime.stripe_locks.write_keys(&keys);
-            if self.stop.load(Ordering::Relaxed) {
-                return stop(&"another part of it failed");
+            if self.progress.stop.load(Ordering::Relaxed) {
+                return stop(&STOPPED);
             }
             if sr.failed.load(Ordering::Relaxed) {
                 return Err(Unfilled::Skip(self.broken(&SPOILED)));
@@ -283,7 +313,7 @@ impl<'a> Backfill<'a> {
             if let Some(pd_id) = self.pool.out_of_date_pd(live) {
                 return stop(&format_args!("PD {pd_id} failed meanwhile"));
             }
-            for shadow in &sr.shadows {
+            let mut fill = |shadow: &ShadowTarget| {
                 let midx = set_idx * self.desc.set_size as usize + shadow.pos_in_set;
                 // A good member is copied: after a crash or a write that failed,
                 // the parity of the stripe may not fit it. Its disk can still be
@@ -302,18 +332,21 @@ impl<'a> Backfill<'a> {
                     pd: shadow.pd.clone(),
                     chunklet_index: shadow.chunklet_index,
                     in_chunklet_off: base_off,
-                    data: buf,
+                    data: &*buf,
                 };
-                let write = || submit_strip_writes(vec![write]);
-                if let Err(e) = with_io_class(IoClass::Maintenance, write) {
+                submit_strip_writes(vec![write]).or_else(|e| {
                     shadow.pd.set_unreliable();
                     let pos = shadow.pos_in_set;
-                    return stop(&format_args!(
+                    stop(&format_args!(
                         "write of the new member (set {set_idx} pos {pos}) failed: {e}"
-                    ));
-                }
-            }
+                    ))
+                })
+            };
+            with_io_class(IoClass::Maintenance, || sr.shadows.iter().try_for_each(&mut fill))?;
             sr.cursor.store(s + n, Ordering::Release);
+            let filled = sr.shadows.len() as u64 * n * strip_bytes;
+            self.progress.bytes_left.fetch_sub(filled, Ordering::Relaxed);
+            self.pool.pace.copied(filled);
             s += n;
         }
         Ok(())
@@ -344,10 +377,17 @@ impl<'a> Backfill<'a> {
         let _io = self.runtime.io_lock.write();
         // Only now can no foreground write fail to reach the shadows.
         let filled = done.len();
+        // A lost member is better off on a PD that is drained than nowhere.
+        let avoid = match self.progress.work {
+            RecoveryWork::Rebuild => BTreeSet::new(),
+            RecoveryWork::Rebalance => self.pool.state.read().draining.clone(),
+        };
         done.retain(|&set_idx| {
             let sr = targets(set_idx);
             let new_pds: BTreeSet<PdId> = sr.shadows.iter().map(|s| s.pd.pd_id()).collect();
-            !sr.failed.load(Ordering::Relaxed) && self.pool.out_of_date_pd(&new_pds).is_none()
+            !sr.failed.load(Ordering::Relaxed)
+                && self.pool.out_of_date_pd(&new_pds).is_none()
+                && new_pds.is_disjoint(&avoid)
         });
         let spoiled = filled - done.len();
 
@@ -374,7 +414,10 @@ impl<'a> Backfill<'a> {
             let desc = self.pool.with_moved_members(self.desc.id, &moves)?;
             self.pool.commit_moved_members(&desc, &edits)?;
             self.runtime.bump();
-            done.drain(..).for_each(|set_idx| set_committed[set_idx] = true);
+            for set_idx in done.drain(..) {
+                targets(set_idx).committed.store(true, Ordering::Relaxed);
+                set_committed[set_idx] = true;
+            }
         }
         if spoiled > 0 {
             return Err(self.broken(&format_args!("{SPOILED} ({spoiled} sets)")));
@@ -391,7 +434,7 @@ fn work_order(targets_by_set: &[Option<SetRebuild>]) -> Vec<(usize, &SetRebuild)
     let mut todo = Vec::new();
     for (set_idx, sr) in targets_by_set.iter().enumerate() {
         let Some(sr) = sr else { continue };
-        let lost = sr.shadows.iter().filter(|s| s.copy_source.is_none()).count();
+        let lost = sr.lost();
         let turn = on_pd.entry((lost, sr.shadows[0].pd.pd_id())).or_default();
         todo.push((std::cmp::Reverse(lost), *turn, set_idx, sr));
         *turn += 1;
@@ -408,7 +451,7 @@ fn batch_buf(engine: &dyn ReconstructEngine) -> ChunkletResult<AlignedBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::RawDevice;
+    use crate::io::{IoBackend, RawDevice, StripRead};
     use crate::pool::{LdSpec, PoolConfig, RebalanceOptions, ShadowTarget};
     use crate::types::LdId;
     use tempfile::TempDir;
@@ -431,7 +474,7 @@ mod tests {
         };
         let raw = |i| RawDevice::open_or_create(&dir.path().join(format!("pd{i}")), 6 << 30);
         let pool = Pool::create((0..pds).map(|i| raw(i).unwrap()).collect(), config).unwrap();
-        pool.set_rebuild_workers(1);
+        pool.pace.max_workers.store(1, Ordering::Relaxed);
         let ld = pool.create_ld(spec).unwrap();
         let desc = pool.find_ld(ld).unwrap();
         let sets = desc.members.len() / desc.set_size as usize;
@@ -514,6 +557,68 @@ mod tests {
         assert!(!t.set(0).contains(&gone), "the new member was thrown away");
         t.assert_holds(0);
         t.assert_holds(1);
+    }
+
+    struct CountWrites {
+        inner: Arc<dyn IoBackend>,
+        to: (PdId, u32),
+        count: AtomicUsize,
+    }
+
+    impl IoBackend for CountWrites {
+        fn name(&self) -> &'static str {
+            "count-writes"
+        }
+
+        fn submit_reads(&self, ops: &mut [StripRead<'_>]) -> ChunkletResult<()> {
+            self.inner.submit_reads(ops)
+        }
+
+        fn submit_writes_detailed(&self, ops: &[StripWrite<'_>]) -> Vec<ChunkletResult<()>> {
+            let ours = ops.iter().filter(|op| (op.pd.pd_id(), op.chunklet_index) == self.to);
+            self.count.fetch_add(ours.count(), Ordering::Relaxed);
+            self.inner.submit_writes_detailed(ops)
+        }
+    }
+
+    /// Once its new member is a member, a set is like any other, however long the rebuild
+    /// of the others takes.
+    #[test]
+    fn a_set_that_is_committed_is_written_once() {
+        let raid5 = LdSpec::raid5(2, 1, 3, 0);
+        for spec in [LdSpec::mirror(3, 1, 3, 0), raid5, LdSpec::raid6(2, 1, 3, 0)] {
+            let t = make_pool(spec.set_size as usize + 1, spec);
+            t.pool.pace.commit_at_once.store(true, Ordering::Relaxed);
+            let (gone, _) = shared_pd(&t);
+            t.pool.mark_pd_failed(gone).unwrap();
+            let block = [9u8; 4096];
+            let is_first_done = |cursors: &BTreeMap<usize, u64>| {
+                cursors.contains_key(&0) && !t.set(0).contains(&gone)
+            };
+            let write = || {
+                let desc = t.pool.find_ld(t.ld).unwrap();
+                let set = &desc.members[..desc.set_size as usize];
+                let new = set.iter().find(|m| m.generation > 0).expect("the new member");
+                let pds: Vec<_> = t.pool.state.read().pds.values().cloned().collect();
+                let counting = Arc::new(CountWrites {
+                    inner: pds[0].backend(),
+                    to: (new.pd, new.chunklet_index),
+                    count: AtomicUsize::new(0),
+                });
+                pds.iter().for_each(|pd| pd.set_backend(counting.clone()));
+                let ld = t.pool.open_ld(t.ld).unwrap();
+                // Whatever its role is, a stripe that is written completely has it.
+                let stripe = block.repeat(desc.set_size as usize);
+                ld.write_many_at(&[(LEN as u64, &stripe[..ld.strip_size().max(4096)])]).unwrap();
+                assert_eq!(counting.count.load(Ordering::Relaxed), 1);
+                assert!(!t.cursors().is_empty(), "the rebuild was over");
+                pds.iter().for_each(|pd| pd.set_backend(counting.inner.clone()));
+            };
+            during(&t, || t.pool.rebuild_ld(t.ld), is_first_done, write).unwrap();
+            (0..3).for_each(|set| t.assert_holds(set));
+            let scrub = t.pool.scrub_ld(t.ld).unwrap();
+            assert!(scrub.mismatches.is_empty(), "{:?}", scrub.mismatches);
+        }
     }
 
     /// One bad disk area must not keep the redundancy from the rest of the LD.
@@ -656,7 +761,8 @@ mod tests {
                 chunklet_index: 0,
                 copy_source: copied.then(|| (pds[2].clone(), 0)),
             };
-            Some(SetRebuild::new((0..2).map(|i| shadow(i >= lost)).collect()))
+            // One of them has a new place.
+            Some(SetRebuild::new(vec![shadow(lost == 0)], lost))
         };
         let sets = [to(0, 1), to(0, 1), None, to(0, 1), to(1, 1), to(1, 1), to(1, 0), to(1, 2)];
         let order: Vec<usize> = work_order(&sets).iter().map(|(set_idx, _)| *set_idx).collect();

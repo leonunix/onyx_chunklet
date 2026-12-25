@@ -561,16 +561,17 @@ impl Pool {
         })
     }
 
-    /// The first of `pds` that missed writes, or is marked failed. Its strips
-    /// must not be the source of a rebuild or a move. The answer holds for the
-    /// stripes the caller has locked.
+    /// The first of `pds` that missed writes, is marked failed, or is not in the pool any
+    /// more. Its strips must not be the source of a rebuild or a move. The answer holds for
+    /// the stripes the caller has locked.
     pub(super) fn out_of_date_pd(&self, pds: &BTreeSet<PdId>) -> Option<PdId> {
         let s = self.state.read();
-        let entry = s.pd_list.iter().find(|e| {
-            let out_of_date = || s.pds.get(&e.pd_id).is_some_and(|pd| pd.is_out_of_date());
-            pds.contains(&e.pd_id) && (e.flags & pool_pd_flags::FAILED != 0 || out_of_date())
-        });
-        entry.map(|e| e.pd_id)
+        let flags: BTreeMap<PdId, u32> = s.pd_list.iter().map(|e| (e.pd_id, e.flags)).collect();
+        let up_to_date = |pd_id: &PdId| {
+            flags.get(pd_id).is_some_and(|flags| flags & pool_pd_flags::FAILED == 0)
+                && !s.pds.get(pd_id).is_some_and(|pd| pd.is_out_of_date())
+        };
+        pds.iter().copied().find(|pd_id| !up_to_date(pd_id))
     }
 }
 

@@ -207,7 +207,7 @@ fn r6_degraded_write_both_parities_failed_round_trip() {
 }
 
 /// R6: drop P only (Q healthy). Write must compute Q (and skip P), read
-/// back via reconstruct_one_data_via_q after also dropping a data position
+/// back via one_data_via_q_from after also dropping a data position
 /// must succeed.
 #[test]
 fn r6_degraded_write_p_failed_then_q_reconstruct() {
@@ -231,7 +231,7 @@ fn r6_degraded_write_p_failed_then_q_reconstruct() {
     drop((ld, pool));
 
     // Now also drop data position 2 → F=2 (P + D2). Reading data_pos 2
-    // must use reconstruct_one_data_via_q (P is gone, Q computed during
+    // must use one_data_via_q_from (P is gone, Q computed during
     // the degraded write must be correct).
     let pool_full2 = open_subset(&paths, &[p_idx]);
     let d2_idx = path_for_member(&pool_full2, &paths, 2);
@@ -373,7 +373,7 @@ fn r6_rw_path_parity_correct() {
     assert_eq!(&readback[2 * STRIP..], &initial[2 * STRIP..]);
 }
 
-/// R6 reconstruct_one_data_via_q correctness: drop P, ensure read-back via
+/// R6 one_data_via_q_from correctness: drop P, ensure read-back via
 /// the Q-based formula matches the originally written bytes.
 #[test]
 fn r6_reconstruct_via_q_when_p_dropped() {

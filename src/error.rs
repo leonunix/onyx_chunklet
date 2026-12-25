@@ -44,12 +44,9 @@ pub enum ChunkletError {
     #[error("pool inconsistency: {0}")]
     PoolMismatch(String),
 
-    #[error("not enough free chunklets on PD {pd:?}: need {need}, have {have}")]
-    NoSpace {
-        pd: crate::types::PdId,
-        need: u32,
-        have: u32,
-    },
+    /// The disks that the pool has are too full for it. More of them would help.
+    #[error("no room: {0}")]
+    NoRoom(String),
 
     #[error("invariant violated: {0}")]
     Invariant(String),

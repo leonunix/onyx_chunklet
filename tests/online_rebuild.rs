@@ -2,17 +2,17 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use onyx_chunklet::io::{IoBackendKind, RawDevice};
-use onyx_chunklet::pool::{LdSpec, RebalanceOptions};
+use onyx_chunklet::pool::{LdSpec, RebalanceOptions, RecoveryPriority};
 use onyx_chunklet::types::{LdId, BLOCK_SIZE};
-use onyx_chunklet::{PdId, Pool, PoolConfig};
+use onyx_chunklet::{LogicalDisk, PdId, Pool, PoolConfig};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use tempfile::TempDir;
 
-use common::{make_pool, make_pool_with, open_full, pattern};
+use common::{make_pool, make_pool_with, open_full, path_for_member, pattern};
 
 const BLOCK: usize = BLOCK_SIZE as usize;
 /// Part of each set that the tests write to: its beginning.
@@ -44,31 +44,53 @@ fn sets(pool: &Pool, ld: LdId) -> usize {
 fn keep_writing(pool: &Pool, id: LdId, at: u64, seed: u64, stop: &AtomicBool) -> Vec<u8> {
     let mut ld = pool.open_ld(id).unwrap();
     // Each commit of the rebuild makes the open handles stale.
-    let mut write = |at: u64, data: &[u8]| {
-        while let Err(e) = ld.write_at(at, data) {
+    let mut write = |ops: &[(u64, &[u8])], at_once: bool| {
+        let write = |ld: &dyn LogicalDisk| match at_once {
+            true => ld.write_many_at(ops),
+            false => ops.iter().try_for_each(|(at, data)| ld.write_at(*at, data)),
+        };
+        while let Err(e) = write(&*ld) {
             assert!(e.to_string().contains("stale"), "{e}");
             ld = pool.open_ld(id).unwrap();
         }
     };
     let mut rng = StdRng::seed_from_u64(seed);
     let mut area = vec![0u8; USED / 4];
-    write(at, &area);
+    write(&[(at, &area)], false);
     let mut round = 0;
     while !stop.load(Ordering::Relaxed) || round < 100 {
         let blocks = rng.gen_range(1..=24);
         let from = rng.gen_range(0..=area.len() / BLOCK - blocks) * BLOCK;
         let data = pattern(seed ^ (round << 8), blocks * BLOCK, from as u64);
-        write(at + from as u64, &data);
-        area[from..from + data.len()].copy_from_slice(&data);
+        // All of it, or pieces with gaps between them.
+        let piece = if rng.gen() { blocks } else { rng.gen_range(1..=4) };
+        let pieces = data.chunks(piece * BLOCK).enumerate().step_by(2);
+        let pieces: Vec<_> = pieces.map(|(i, data)| (from + i * piece * BLOCK, data)).collect();
+        let ops: Vec<_> = pieces.iter().map(|(from, data)| (at + *from as u64, *data)).collect();
+        write(&ops, rng.gen());
+        for (from, data) in pieces {
+            area[from..from + data.len()].copy_from_slice(data);
+        }
         round += 1;
     }
     area
 }
 
-fn write_during_a_rebuild(spec: LdSpec, workers: usize) {
+/// Let `priority` decide how many workers a rebuild has: there is always user IO.
+fn keep_busy(pool: &Pool, priority: RecoveryPriority) {
+    let ios = AtomicU64::new(0);
+    pool.set_user_io_count(move || ios.fetch_add(1 << 20, Ordering::Relaxed));
+    pool.set_recovery_priority(priority);
+}
+
+fn write_during_a_rebuild(spec: LdSpec, priority: RecoveryPriority) {
+    write_during_a_rebuild_with(spec, priority, false);
+}
+
+fn write_during_a_rebuild_with(spec: LdSpec, priority: RecoveryPriority, exact_locks: bool) {
     let dir = TempDir::new().unwrap();
     let (pool, paths) = make_pool_with(&dir, 7, IoBackendKind::Uring);
-    pool.set_rebuild_workers(workers);
+    keep_busy(&pool, priority);
     let id = pool.create_ld(spec).unwrap();
     let n_sets = sets(&pool, id);
     let set_bytes = pool.open_ld(id).unwrap().capacity_bytes() / n_sets as u64;
@@ -88,6 +110,7 @@ fn write_during_a_rebuild(spec: LdSpec, workers: usize) {
         };
         let writers: Vec<_> = areas.iter().enumerate().map(write).collect();
         pool.mark_pd_failed(victim).unwrap();
+        assert_eq!(pool.set_exact_key_locks(id, exact_locks), Some(false));
         let report = pool.rebuild_ld(id).unwrap();
         assert!(report.rebuilt_members > 1, "one is no work for two");
         stop.store(true, Ordering::Relaxed);
@@ -114,22 +137,27 @@ fn write_during_a_rebuild(spec: LdSpec, workers: usize) {
 
 #[test]
 fn writes_during_a_rebuild_mirror() {
-    write_during_a_rebuild(LdSpec::mirror(2, 2, 3, 0), 8);
+    write_during_a_rebuild(LdSpec::mirror(2, 2, 3, 0), RecoveryPriority::Medium);
 }
 
 #[test]
 fn writes_during_a_rebuild_raid5() {
-    write_during_a_rebuild(LdSpec::raid5(3, 1, 3, 0), 8);
+    write_during_a_rebuild(LdSpec::raid5(3, 1, 3, 0), RecoveryPriority::Medium);
 }
 
 #[test]
 fn writes_during_a_rebuild_raid6() {
-    write_during_a_rebuild(LdSpec::raid6(3, 1, 3, 0), 8);
+    write_during_a_rebuild(LdSpec::raid6(3, 1, 3, 0), RecoveryPriority::Medium);
 }
 
 #[test]
 fn writes_during_a_rebuild_with_one_worker() {
-    write_during_a_rebuild(LdSpec::raid6(3, 1, 3, 0), 1);
+    write_during_a_rebuild(LdSpec::raid6(3, 1, 3, 0), RecoveryPriority::Low);
+}
+
+#[test]
+fn writes_during_a_rebuild_with_exact_locks() {
+    write_during_a_rebuild_with(LdSpec::raid6(3, 1, 3, 0), RecoveryPriority::Medium, true);
 }
 
 /// Add a row to `ld` and write to it, which a commit of the older member list undoes.
@@ -157,6 +185,7 @@ fn an_ld_that_grows_during_its_rebuild_stays_grown() {
     let id = pool.create_ld(LdSpec::raid6(3, 1, 2, 0)).unwrap();
     let victim = pool.find_ld(id).unwrap().members[0].pd;
     pool.mark_pd_failed(victim).unwrap();
+    pool.set_keep_recovery_room(false);
     let mut grown = None;
     let rebuild = || pool.rebuild_ld(id);
     during(&pool, rebuild, || grown = Some(grow(&pool, id))).unwrap();
@@ -198,7 +227,7 @@ fn an_ld_that_grows_while_a_member_moves_stays_grown() {
 fn a_disk_that_fails_during_a_rebuild_is_marked_at_once() {
     let dir = TempDir::new().unwrap();
     let (pool, _) = make_pool(&dir, 7);
-    pool.set_rebuild_workers(1);
+    keep_busy(&pool, RecoveryPriority::Low);
     let id = pool.create_ld(LdSpec::raid6(3, 1, 1, 0)).unwrap();
     let members = pool.find_ld(id).unwrap().members;
     pool.mark_pd_failed(members[0].pd).unwrap();
@@ -210,4 +239,29 @@ fn a_disk_that_fails_during_a_rebuild_is_marked_at_once() {
     assert!(err.unwrap_err().to_string().contains("failed meanwhile"));
     // The next one replaces both.
     assert_eq!(pool.rebuild_ld(id).unwrap().rebuilt_members, 2);
+}
+
+/// It is wiped, which the members on it have to be rebuilt for: that rebuild runs already.
+#[test]
+fn a_disk_that_returns_during_the_rebuild_is_taken_back_after_it() {
+    let dir = TempDir::new().unwrap();
+    let (pool, paths) = make_pool(&dir, 7);
+    keep_busy(&pool, RecoveryPriority::Medium);
+    let id = pool.create_ld(LdSpec::raid6(3, 1, 1, 0)).unwrap();
+    let data = pattern(7, USED, 0);
+    pool.open_ld(id).unwrap().write_at(0, &data).unwrap();
+    let victim = pool.find_ld(id).unwrap().members[0].pd;
+    let path = &paths[path_for_member(&pool, &paths, 0)];
+    pool.mark_pd_failed(victim).unwrap();
+    let rebuilt = during(&pool, || pool.rebuild_ld(id), || {
+        let report = pool.reintegrate_wipe(RawDevice::open(path).unwrap()).unwrap();
+        assert_eq!(report.replaced_pd_id, victim);
+        assert!(!migrating(&pool));
+    });
+    assert_eq!(rebuilt.unwrap().rebuilt_members, 1);
+    assert!(pool.failed_pds().is_empty());
+    drop(pool);
+    let mut got = vec![0u8; data.len()];
+    open_full(&paths).open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+    assert!(got == data);
 }

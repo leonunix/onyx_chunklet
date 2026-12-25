@@ -248,6 +248,40 @@ fn raid6_rebuilds_any_two_members() {
     });
 }
 
+/// The member on the drained disk is still good, so the set did not lose too many.
+#[test]
+fn a_disk_can_be_drained_whose_set_lost_two_others() {
+    let dir = TempDir::new().unwrap();
+    let (pool, _paths) = make_pool(&dir, 7);
+    let id = pool.create_ld(LdSpec::raid6(2, 1, 1, 0)).unwrap();
+    let payload = pattern(1, 24 << 10, 0);
+    pool.open_ld(id).unwrap().write_at(0, &payload).unwrap();
+    let members = pool.find_ld(id).unwrap().members;
+    members[..2].iter().for_each(|m| pool.mark_pd_failed(m.pd).unwrap());
+    assert_eq!(pool.drain_pd(members[2].pd).unwrap().members_migrated, 3);
+    let now = pool.find_ld(id).unwrap().members;
+    assert!(now[..3].iter().all(|m| members[..3].iter().all(|old| old.pd != m.pd)));
+    let mut got = vec![0u8; payload.len()];
+    pool.open_ld(id).unwrap().read_at(0, &mut got).unwrap();
+    assert!(got == payload);
+}
+
+/// A set that is destroyed cannot leave a disk, so the drain does not begin.
+#[test]
+fn a_drain_past_a_destroyed_set_moves_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (pool, _paths) = make_pool(&dir, 6);
+    let raid5 = pool.create_ld(LdSpec::raid5(2, 1, 1, 0)).unwrap();
+    let members = pool.find_ld(raid5).unwrap().members;
+    members[..2].iter().for_each(|m| pool.mark_pd_failed(m.pd).unwrap());
+    let mirror = pool.create_ld(LdSpec::mirror(2, 1, 4, 0)).unwrap();
+    let before = pool.find_ld(mirror).unwrap();
+    assert!(before.members.iter().any(|m| m.pd == members[2].pd));
+    let err = pool.drain_pd(members[2].pd).unwrap_err().to_string();
+    assert!(err.contains("lost too many"), "{err}");
+    assert_eq!(pool.find_ld(mirror).unwrap(), before);
+}
+
 // ------ No-redundancy LDs --------------------------------------------------
 
 #[test]

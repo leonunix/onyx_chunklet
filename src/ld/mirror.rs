@@ -179,11 +179,7 @@ impl LdMirror {
         for (offset, buf) in ops {
             let _ = self.for_each_segment(*offset, buf.len(), |row, set, off_in_c, range| {
                 let set_idx = row * row_size + set;
-                if let Some(sr) = progress
-                    .targets_by_set
-                    .get(set_idx)
-                    .and_then(|o| o.as_ref())
-                {
+                if let Some(sr) = progress.filling(set_idx) {
                     if sr.takes_writes_to(off_in_c / self.strip_bytes) {
                         for shadow in &sr.shadows {
                             writes.push(StripWrite {

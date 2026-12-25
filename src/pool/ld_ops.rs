@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::allocator::{plan_alloc, AllocRequest, PdFreeView};
+use crate::allocator::PdFreeView;
 use crate::chunklet::ChunkletHeader;
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::ld::descriptor::LdDescriptor;
@@ -353,7 +353,9 @@ impl Pool {
     /// Raid0 (P3), Raid6 (P4). Spec validation is per-level; allocator
     /// failures (e.g. set_size > distinct PDs) bubble up unchanged.
     ///
-    /// On success the new LD is durably persisted on every PD's manifest.
+    /// On success the new LD is durably persisted on every PD's manifest. Fails with
+    /// [`ChunkletError::NoRoom`] if a disk that fails could not be replaced any more, see
+    /// [`Pool::set_keep_recovery_room`]. So does [`Pool::extend_ld`].
     pub fn create_ld(&self, spec: LdSpec) -> ChunkletResult<LdId> {
         match spec.raid_level {
             RaidLevel::Plain => {
@@ -436,35 +438,18 @@ impl Pool {
 
         let _commit = self.manifest_lock.lock();
 
-        let pd_views = self.snapshot_free_views()?;
-        let total_members =
-            (spec.set_size as usize) * (spec.row_size as usize) * (spec.num_rows as usize);
-        let role_per_set = role_pattern_for(spec.raid_level, spec.set_size);
-        let mut role_assignments = Vec::with_capacity(total_members);
-        for _ in 0..((spec.row_size as usize) * (spec.num_rows as usize)) {
-            role_assignments.extend_from_slice(&role_per_set);
-        }
-        debug_assert_eq!(role_assignments.len(), total_members);
-        let req = AllocRequest {
-            set_size: spec.set_size,
-            row_size: spec.row_size,
-            num_rows: spec.num_rows,
-            role_assignments,
-            ha_domain: spec.ha_domain,
-        };
-        let plan = plan_alloc(&req, pd_views)?;
-
         let new_id = LdId::new_v4();
-        let desc = LdDescriptor {
+        let empty = LdDescriptor {
             id: new_id,
             raid_level: spec.raid_level,
             set_size: spec.set_size,
             row_size: spec.row_size,
-            num_rows: spec.num_rows,
+            num_rows: 0,
             strip_size_log2: spec.strip_size_log2,
             ha_domain: spec.ha_domain,
-            members: plan.members,
+            members: Vec::new(),
         };
+        let desc = self.plan_rows(&empty, spec.num_rows)?;
 
         self.commit_new_ld(desc)?;
         Ok(new_id)
@@ -606,38 +591,7 @@ impl Pool {
             return existing.capacity_bytes();
         }
 
-        let new_num_rows = existing
-            .num_rows
-            .checked_add(additional_rows)
-            .ok_or_else(|| {
-                ChunkletError::Invariant(format!(
-                    "extend_ld: num_rows overflow ({} + {})",
-                    existing.num_rows, additional_rows
-                ))
-            })?;
-
-        let role_per_set = role_pattern_for(existing.raid_level, existing.set_size);
-        let new_set_count = (existing.row_size as usize) * (additional_rows as usize);
-        let mut role_assignments = Vec::with_capacity(role_per_set.len() * new_set_count);
-        for _ in 0..new_set_count {
-            role_assignments.extend_from_slice(&role_per_set);
-        }
-
-        let pd_views = self.snapshot_free_views()?;
-        let plan = plan_alloc(
-            &AllocRequest {
-                set_size: existing.set_size,
-                row_size: existing.row_size,
-                num_rows: additional_rows,
-                role_assignments,
-                ha_domain: existing.ha_domain,
-            },
-            pd_views,
-        )?;
-
-        let mut new_desc = existing.clone();
-        new_desc.num_rows = new_num_rows;
-        new_desc.members.extend(plan.members);
+        let new_desc = self.plan_rows(&existing, additional_rows)?;
 
         // Only freshly-allocated members get header writes + bitmap flips.
         // Touching old members would clobber their rebuild `generation`.
@@ -654,6 +608,8 @@ impl Pool {
             .pds
             .iter()
             .filter(|(pd_id, _)| s.pd_health.get(pd_id) != Some(&crate::pool::PdHealth::Failed))
+            // Its drain has looked already which LDs are on it.
+            .filter(|(pd_id, _)| !s.draining.contains(pd_id))
             .map(|(pd_id, pd)| (*pd_id, pd.clone()))
             .collect();
         drop(s);
@@ -726,7 +682,7 @@ impl Pool {
     }
 }
 
-fn role_pattern_for(raid_level: RaidLevel, set_size: u8) -> Vec<LdRole> {
+pub(super) fn role_pattern_for(raid_level: RaidLevel, set_size: u8) -> Vec<LdRole> {
     match raid_level {
         RaidLevel::Plain | RaidLevel::Mirror | RaidLevel::Raid0 => {
             vec![LdRole::Data; set_size as usize]
