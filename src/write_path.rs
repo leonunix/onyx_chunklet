@@ -57,6 +57,11 @@ counters!(
 // switch's self-proof, moves only while it is on.
 counters!(RT_READ_SCRATCH);
 
+// Records of the stripes about to be written (`ld::intent`), one per write to a RAID5/6 LD.
+// `NS` is from before the slot is taken until the record is on disk, `WAITS` how often there
+// was no free slot, `BYTES` counts all copies.
+counters!(INTENT_CALLS, INTENT_NS, INTENT_BYTES, INTENT_WAITS);
+
 counters!(
     R6_BATCH_CALLS,
     R6_BATCH_OPS,
@@ -167,6 +172,12 @@ pub struct WritePathStats {
     pub rt_read_unlocked_fallbacks: u64,
     /// Healthy-only reads run on reused per-thread `Vec`s (`io::scratch`).
     pub rt_read_scratch: u64,
+    /// See `ld::intent`: records written, the time until they were on disk, their bytes on all
+    /// disks, and how often a write had to wait for a slot.
+    pub intent_calls: u64,
+    pub intent_ns: u64,
+    pub intent_bytes: u64,
+    pub intent_waits: u64,
     /// `write_many_at` entries that took the batched RAID6 path.
     pub r6_batch_calls: u64,
     /// Caller-supplied ops (one per LD-level write) across those batches.
@@ -286,6 +297,10 @@ pub fn stats() -> WritePathStats {
         rt_read_unlocked: g(&RT_READ_UNLOCKED),
         rt_read_unlocked_fallbacks: g(&RT_READ_UNLOCKED_FALLBACKS),
         rt_read_scratch: g(&RT_READ_SCRATCH),
+        intent_calls: g(&INTENT_CALLS),
+        intent_ns: g(&INTENT_NS),
+        intent_bytes: g(&INTENT_BYTES),
+        intent_waits: g(&INTENT_WAITS),
         r6_batch_calls: g(&R6_BATCH_CALLS),
         r6_batch_ops: g(&R6_BATCH_OPS),
         r6_batch_stripes: g(&R6_BATCH_STRIPES),

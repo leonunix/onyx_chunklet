@@ -33,6 +33,12 @@ pub const SUPERBLOCK_SLOT_B_OFFSET: u64 = SUPERBLOCK_SLOT_CAPACITY; // 32 MiB
 pub const BITMAP_SLOT_A_OFFSET: u64 = 2 * SUPERBLOCK_SLOT_CAPACITY; // 64 MiB
 pub const BITMAP_SLOT_B_OFFSET: u64 = BITMAP_SLOT_A_OFFSET + BITMAP_SLOT_BYTES;
 
+/// Where a PD keeps records of the writes that run, see `ld::intent`. Only in the head. In
+/// pools of older versions nothing is there, and those versions leave it alone, so this needed
+/// no new [`SUPERBLOCK_VERSION`].
+pub const WRITE_INTENT_OFFSET: u64 = 96 << 20;
+pub const WRITE_INTENT_BYTES: u64 = 8 << 20;
+
 /// Bitmap region size per slot: 256 KiB. Supports up to 256 Ki chunklets = 256 TiB per PD.
 pub const BITMAP_SLOT_BYTES: u64 = 256 * 1024;
 

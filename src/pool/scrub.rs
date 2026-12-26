@@ -148,6 +148,8 @@ impl Pool {
             return Ok(report);
         }
 
+        // Of those it is known that not the disks are to blame.
+        self.resync_ld(&target.desc, &runtime, false);
         let sets = (target.desc.row_size as usize) * (target.desc.num_rows as usize);
         for set_idx in 0..sets {
             let found = self.scrub_set(&runtime, &mut target, set_idx)?;

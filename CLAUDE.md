@@ -145,7 +145,7 @@ offset 1 MiB       : 第一个 chunklet 起始
 - 登记要拿 `manifest_lock`，所以**长操作不准整段持有它**（scrub / rebuild / rebalance 都是分批）。
 - 带 `MISSED_WRITES` 的 PD 不能 `clear_pd_failed`，只能重建后 `reintegrate_wipe`。
 - **写失败超过冗余**（返回错误，成员不作废）的 RAID5/6 条带记入 `FaultReporter::note_parity`：校验不可信，
-  整条重算成功之前不准走增量写（PDW/RMW）。只在内存里，重启后就是普通的 write hole。
+  整条重算成功之前不准走增量写（PDW/RMW）。盘上的写前记录会一直留着，重启后接着算。
 - 重建 / 搬迁每批都要查 `out_of_date_pd`，中途漏写的 PD 不能当数据来源；提交前再查一次目标盘。
 - **成员被判"数据是错的"**（scrub、`mark_chunklet_bad`）时，在 `io_lock.write()` 下调
   `LdRuntime::has_wrong_data`：正在重建的那个 set 已经从它算出来的也是错的，整个 set 重来。
@@ -158,9 +158,42 @@ offset 1 MiB       : 第一个 chunklet 起始
   校验可能对不上，重算会毁掉好数据。
 - **scrub 标 `Bad` 前先看这个 set 还缺不缺得起**（`commit_bad_marks`，每扫完一个 set 就标，和写路径一样在
   `faults.unrecorded` 下决定）。缺不起就只告警，带错的那份留着用；标记写不进盘头就撤销，不能让 LD 停写。
-- **已知限制**：条带写失败、没有重写、之后又坏一块盘，这时降级读和重建会从不可信的校验算出错数据，不报错
-  （标准 write hole；报错会让重建永远做不完）。drain 时一个 set 读失败超过 `MAX_FAILED_COPIES` 次、
-  其余改为重算，也一样。靠上层 CRC 发现。
+- **已知限制**：校验不可信的条带（`Pool::unreliable_stripes`）还没修好又坏了盘，或**缺着盘时崩溃**，降级读和
+  重建会从不可信的校验算出错数据，不报错（报错会让重建永远做不完）。drain 时一个 set 读失败超过
+  `MAX_FAILED_COPIES` 次、其余改为重算，也一样。靠上层 CRC 发现。
+
+### 写前记录（崩溃后只核对写到一半的条带）
+
+RAID5/6 写到一半时崩溃，校验和数据对不上，坏盘时会算出错数据，连这次没写的块也一起错（write hole）。所以每次写之前先
+在盘上记下要写哪些条带（`src/ld/intent.rs`），下次打开只核对这些（`src/pool/resync.rs`），不用全盘 scrub。
+
+- **任何会改校验的写都必须夹在 `FaultReporter::begin_write` 和 `note_parity` 之间**，持着这些条带的锁。现在有
+  五处：RAID5/6 各自的批量写和 `submit_set_absorb`，加上 `discard_in_ld`。新加写路径漏了它，崩溃测试不一定抓得到。
+- 记录在每块 PD 头部保留区的 96~104 MiB：256 个槽，每槽 32 KiB，写在"容错数 + 1"块盘上（RAID6 三份）。写完
+  **不清除**，槽直接给后面的用；每条记录带着"当时最老的未完成序号"，最新一条就说明了哪些还算数。没升
+  `SUPERBLOCK_VERSION`：老版本不碰这块区域，只是崩溃后不会修。
+- 盘有易失缓存时，**任何记录都要等一次 flush 成功才能释放槽**，不管它是写完了还是"不用再看了"（攒够 64 条一起
+  flush）。要刷的是崩溃后可能回来当好盘的全部盘（`pds_that_can_be_back`），不只是现在在用的。有盘刷不成就一个也不
+  释放，槽用完后写入直接报错；不能在这里等，隔离那块盘要的锁正被写入拿着。盘都是直写的就没有这一步。
+- 数据条永远是对的（新的或旧的都行，没人被告知写完了），所以修 = 从数据重算校验。**缺盘时**不一定算得出来：
+  RAID6 缺一块数据盘，P 和 Q 算出来一致就是好的（记进 `recheck`，盘回来后再看一次，它带回来的可能是另一个版本）；
+  否则留在 `torn`，记录也留着，盘回来就能修好，回不来就由重建定案，之后把校验改成和它一致。
+- 修复的时机：打开池、搬迁结束、scrub 开始前、`clear_pd_failed` 之后，以及上层定期调的 `Pool::resync`（没有
+  要修的时候几乎不花时间）。正在被重建填充的 set 先不动，否则新校验到不了新成员。
+- **有盘漏写时，记录要留到"谁漏写了"落盘之后**：写是靠冗余成功的，但这时崩溃，那块盘重开后会被当成好盘，带着
+  旧数据，校验对不上。`note_parity` 看 `unrecorded` / `unrecorded_members` 不空就把条带放进 `recheck`、留下记录；
+  登记成功后 `settle_rechecks` 一起放掉（漏写的盘已经回不来了，条带不用再看）。
+- 一个 LD 留下的记录超过 32 条、或全池超过 56 条，就把最多的那个 LD 的合并成最少的几条（`merge_records`）：总共只有
+  256 个槽，反复写失败不能把别的条带的记录挤掉。其中 16 个槽普通写入不用，专门留给合并，不然缺盘打开时可能一个空槽都
+  没有，写入会一直等。打开时先全部留着，合并完才按上限（112 条）丢（`WriteIntents::loaded`）。
+- 先加进 `torn`，再保留记录；先从 `torn` 和 `recheck` 都清空，再放掉记录（`forget_records`，锁序
+  `faults.unrecorded` → `torn` → `recheck` → `intents.state`）；"都清空了"的检查和放掉要在同一把锁里。
+- **刷盘失败只会被内核报一次，但缓存里的东西已经没了**：`PhysicalDisk::lose_cache` 记住它，之后每次 `sync` 都报错，
+  直到隔离机制把这块盘换掉（`report_lost_caches` 上报它）；重建也不往它上面放。标坏时直接记 `MISSED_WRITES`，不许
+  `clear_pd_failed`。写盘头时的失败也算。
+- 测试在 `src/pool/write_crash_tests.rs`：批里每个条随机落盘或不落盘，然后断电重开；一半的轮次在断电前先让几块盘
+  写失败，断电也可能正好在写盘头列表时。改这里必跑
+  `for i in 1..24: CRASH_SEED=$i CRASH_ROUNDS=40 <lib 测试> parity_fits_after`（并行约 15 秒）。
 
 ### Chunklet bitmap 写入
 
@@ -182,7 +215,8 @@ Pool::open(devices) -> {
        但若有数据只剩它一份好的就拒绝打开
      - 没人用的 chunklet（`Used` 或 `Bad`）释放不掉（只在全员到齐时做）：只告警
   6. 缺席 / 已判坏但没登记漏写的 PD 记入 unrecorded，等第一次写时落盘
-  7. 返回 Pool 句柄；上层可枚举 LD / 创建新 LD
+  7. 读写前记录，把写到一半的条带的校验改对（Pool::recover_writes）
+  8. 返回 Pool 句柄；上层可枚举 LD / 创建新 LD
 }
 ```
 
@@ -283,8 +317,8 @@ Anvin 体系下成立——也就是说必须 encode/decode/RMW 全部用 Anvin�
   chunklet 不够（满负荷写 30 分钟，写放大从 1.1 回到 1.9）。规则：只收整条带，一组里所有成员一起丢，这样校验正好是全零的校验；
   成员盘必须试过"丢弃后读到零"（`gives_zeros`，每次 open 在没人用的 chunklet 上试一次）；缺成员、在重建或搬移时返回
   `false`，上层以后再来；中途出错的条带记成 torn（`note_parity`），下次写会重算全部校验。命令走 io_uring，一条带 32 段、
-  每块盘同时一条（`src/io/discard.rs`），返回时不会还有命令在盘里。**一次别给太多**：引擎中途死掉，这一次给的条带
-  校验都可能是错的，要等再丢一次或整条带重写才对（和写到一半崩溃一样，只是范围大得多）。
+  每块盘同时一条（`src/io/discard.rs`），返回时不会还有命令在盘里。**一次别给太多**：引擎中途死掉，下次打开要把这一次
+  给的条带全部读一遍、重算校验（也有写前记录）。
 - 重建和搬匀时，内容全零、而新位置读出来也已经是零的那一批不写（`backfill.rs`），免得把刚归还的空间又占上。
 - crash mid-rebuild：通过 chunklet `generation` 字段判断，rebuild 写入 `gen+1`，旧
   数据 `gen`，启动时 chunklet header gen < superblock 记录的 target gen → 重新

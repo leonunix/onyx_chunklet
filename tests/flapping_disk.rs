@@ -209,7 +209,8 @@ fn disks_that_each_miss_another_stripe_are_not_all_left_out() {
                 let len = stripes * stripe * STRIP;
                 ld.write_at(0, &pattern(1, len, 0)).unwrap();
                 let new = pattern(2, len, 0);
-                let fails = move |pd, _, off| pds[off as usize / STRIP] == pd;
+                // Not the records of what is about to be written, which are elsewhere.
+                let fails = move |pd, _, off| pds.get(off as usize / STRIP) == Some(&pd);
                 let res = while_failing_at(&pool, fails, || match batched {
                     false => ld.write_at(0, &new),
                     true => {

@@ -6,8 +6,8 @@
 //! else (`PhysicalDisk::gives_zeros`) must not take part. Nor does an LD that has lost
 //! members or that a rebuild or a move runs on, for that takes its data from the others.
 //!
-//! After a crash in between, the parity of a stripe can be wrong, as after one in a write.
-//! That is so for all that one call was given, which had better not be much.
+//! After a crash in between, the parity of a stripe can be wrong, as after one in a write. The
+//! next open has to look at all that one call was given, which had better not be much.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::error::{ChunkletError, ChunkletResult};
 use crate::ld::compute_strip_bytes;
 use crate::ld::descriptor::LdDescriptor;
 use crate::pd::PhysicalDisk;
-use crate::pool::Pool;
+use crate::pool::{resync, Pool};
 use crate::types::{LdId, LdMember, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE};
 
 /// The same stripes of all chunklets of a set, first and past the last.
@@ -116,8 +116,12 @@ impl Pool {
         let Some(work) = self.pieces_by_disk(&desc, &layout, &parts) else {
             return Ok(false);
         };
+        // The other levels have no parity.
+        let recorded = if resync::has_parity(&desc) { &keys[..] } else { &[] };
+        let pds = self.pds_of_set(&desc, parts.first().map_or(0, |part| part.set_idx));
+        let intent = runtime.faults.intents.begin(&desc, pds, recorded)?;
         let done = PhysicalDisk::discard_parts(&work);
-        runtime.faults.note_parity(&keys, done).map(|()| true)
+        runtime.faults.note_parity(recorded, intent, done).map(|()| true)
     }
 
     /// Chunklet, offset and length of what each disk is to discard. `None` if one of the

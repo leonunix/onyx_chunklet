@@ -7,6 +7,7 @@
 //! All mutating ops take `pool.manifest_lock` exclusively — concurrent
 //! `create_ld` / `drop_ld` / `admit` are serialized.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -20,7 +21,7 @@ use crate::ld::{
 use crate::pool::view::BitmapEdits;
 use crate::pool::{LdRuntime, Pool};
 use crate::types::{
-    ChunkletState, HaDomain, LdId, LdMember, LdRole, RaidLevel, CHUNKLET_HEADER_BYTES,
+    ChunkletState, HaDomain, LdId, LdMember, LdRole, PdId, RaidLevel, CHUNKLET_HEADER_BYTES,
     CHUNKLET_SIZE,
 };
 use crate::write_path as wp;
@@ -84,6 +85,9 @@ impl RuntimeLogicalDisk {
             let members = self.pool()?.record_missed_members(self.id(), &self.runtime);
             recorded = recorded.and(members);
         }
+        if recorded.is_ok() && !self.runtime.faults.recheck.is_empty() {
+            self.pool()?.settle_rechecks(self.id(), &self.runtime.faults);
+        }
         result.and(recorded)
     }
 
@@ -91,6 +95,16 @@ impl RuntimeLogicalDisk {
         self.pool.upgrade().ok_or_else(|| {
             ChunkletError::Invariant(format!("LD {} write on a closed pool", self.id()))
         })
+    }
+
+    fn report_lost_caches(&self) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let members = pool.find_ld(self.id()).map_or(Vec::new(), |desc| desc.members);
+        let pds: BTreeSet<PdId> = members.iter().map(|m| m.pd).collect();
+        let lost = |pd_id: &PdId| pool.pd(*pd_id).is_some_and(|pd| pd.check_cache().is_err());
+        pool.report_lost_caches(pds.into_iter().filter(lost));
     }
 
     /// The healthy-only read, when the switch is on. `true` = `ops` are read
@@ -251,7 +265,7 @@ impl LogicalDisk for RuntimeLogicalDisk {
         self.runtime.check_open(self.id(), self.opened_epoch)?;
         let _lifecycle = self.runtime.io_lock.read();
         self.runtime.check_open(self.id(), self.opened_epoch)?;
-        self.inner.flush()
+        self.inner.flush().inspect_err(|_| self.report_lost_caches())
     }
 }
 
@@ -548,6 +562,8 @@ impl Pool {
         let mut s = self.state.write();
         s.ld_list.remove(id);
         s.ld_runtime.remove(&id);
+        drop(s);
+        self.faults.intents.forget(id);
         Ok(())
     }
 

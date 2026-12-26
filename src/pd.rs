@@ -28,7 +28,7 @@ mod discard;
 mod health;
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -45,8 +45,12 @@ use crate::superblock::{foreign_version, slot_len_from_header, SuperblockBody, S
 use crate::types::{
     ChunkletState, PdId, PoolId, BITMAP_SLOT_A_OFFSET, BITMAP_SLOT_BYTES, BITMAP_SLOT_B_OFFSET,
     BLOCK_SIZE, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE, MAX_CHUNKLETS_PER_PD, PD_RESERVED_BYTES,
-    SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET, SUPERBLOCK_VERSION,
+    SUPERBLOCK_SLOT_A_OFFSET, SUPERBLOCK_SLOT_B_OFFSET, SUPERBLOCK_VERSION, WRITE_INTENT_BYTES,
+    WRITE_INTENT_OFFSET,
 };
+
+/// In place of a chunklet index in a write: the offset is in the area of the write intents.
+pub(crate) const INTENT_AREA: u32 = u32::MAX;
 
 pub struct PhysicalDisk {
     raw: RawDevice,
@@ -76,6 +80,8 @@ pub struct PhysicalDisk {
     discarded: Discarded,
     /// See [`PhysicalDisk::set_unreliable`].
     unreliable: AtomicBool,
+    /// See [`PhysicalDisk::lose_cache`].
+    cache_is_lost: AtomicBool,
 }
 
 struct PdState {
@@ -211,6 +217,7 @@ impl PhysicalDisk {
             out_of_date: OutOfDate::default(),
             discarded: Discarded::default(),
             unreliable: AtomicBool::new(false),
+            cache_is_lost: AtomicBool::new(false),
         });
         // Write initial state to slot A (head + tail).
         pd.write_initial()?;
@@ -273,6 +280,7 @@ impl PhysicalDisk {
             out_of_date: OutOfDate::default(),
             discarded: Discarded::default(),
             unreliable: AtomicBool::new(false),
+            cache_is_lost: AtomicBool::new(false),
         }))
     }
 
@@ -512,13 +520,18 @@ impl PhysicalDisk {
         let offset = bitmap_slot_offset(bitmap_slot);
         self.raw.write_at(bitmap, layout.head_base + offset)?;
         self.raw.write_at(bitmap, layout.tail_base + offset)?;
-        self.raw.sync()?;
+        self.sync_head()?;
 
         // Step 2: write the new superblock to head + tail.
         let offset = superblock_slot_offset(sb_slot);
         self.raw.write_at(superblock, layout.head_base + offset)?;
         self.raw.write_at(superblock, layout.tail_base + offset)?;
-        self.raw.sync()
+        self.sync_head()
+    }
+
+    /// For what was just written that is enough also when the cache was lost before.
+    fn sync_head(&self) -> ChunkletResult<()> {
+        self.raw.sync().inspect_err(|_| self.lose_cache())
     }
 
     /// Initial write of the freshly-built manifest. Writes both slot A copies
@@ -653,7 +666,33 @@ impl PhysicalDisk {
     }
 
     pub fn sync(&self) -> ChunkletResult<()> {
-        self.raw.sync()
+        self.check_cache()?;
+        self.raw.sync().inspect_err(|_| self.lose_cache())
+    }
+
+    /// The kernel tells of a failed flush once, but what was in the cache is lost for good. Who
+    /// asks later has to hear it as well, whoever asked first.
+    pub(crate) fn lose_cache(&self) {
+        if !self.cache_is_lost.swap(true, Ordering::AcqRel) {
+            let path = self.raw.path().display();
+            tracing::error!("{path} failed to flush its cache: nobody knows what is on it");
+            self.set_unreliable();
+        }
+    }
+
+    pub(crate) fn check_cache(&self) -> ChunkletResult<()> {
+        if !self.cache_is_lost.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(ChunkletError::Device {
+            path: self.raw.path().to_path_buf(),
+            reason: "it failed to flush its cache before".into(),
+        })
+    }
+
+    pub(crate) fn read_intent_area(&self, offset: u64, buf: &mut [u8]) -> ChunkletResult<()> {
+        let abs = self.chunklet_user_abs_offset(INTENT_AREA, offset, buf.len() as u64)?;
+        self.raw.read_at(buf, abs)
     }
 
     /// Cheap liveness probe: a single aligned read of the head superblock
@@ -686,6 +725,12 @@ impl PhysicalDisk {
         offset: u64,
         len: u64,
     ) -> ChunkletResult<u64> {
+        if chunklet_index == INTENT_AREA {
+            let fits = offset.checked_add(len).is_some_and(|end| end <= WRITE_INTENT_BYTES);
+            return fits.then_some(WRITE_INTENT_OFFSET + offset).ok_or_else(|| {
+                ChunkletError::Invariant(format!("{len} bytes at {offset} of the write intents"))
+            });
+        }
         let total = self.state.read().total_chunklets;
         if chunklet_index >= total {
             return Err(ChunkletError::Invariant(format!(

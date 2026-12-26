@@ -431,6 +431,12 @@ impl Pool {
         }
     }
 
+    /// Until they are out of use, no flush of their LDs succeeds.
+    pub(crate) fn report_lost_caches(&self, pds: impl Iterator<Item = PdId>) {
+        let suspect = |pd_id| SuspectMember { pd_id, chunklet_index: 0 };
+        self.faults.report(pds.map(suspect).collect());
+    }
+
     /// A PD that cannot write its manifest must be isolated like one that fails a
     /// data write.
     pub(super) fn suspect_failed_commits(&self, written: &Written) {
@@ -451,11 +457,16 @@ impl Pool {
     /// since a rebuild waits for that with `manifest_lock` in hand.
     pub(super) fn record_missed_writes(&self) -> ChunkletResult<()> {
         let pds = self.faults.unrecorded.all();
-        if self.state.read().pd_list.iter().any(|e| is_news(&pds, e)) {
+        if self.is_news_to_the_disks(&pds) {
             let _commit = self.manifest_lock.lock();
             self.record_missed_writes_locked()?;
         }
         Ok(())
+    }
+
+    /// Whether one of these PDs would be back as a healthy one after a crash.
+    pub(super) fn is_news_to_the_disks(&self, gone: &BTreeSet<PdId>) -> bool {
+        self.state.read().pd_list.iter().any(|e| is_news(gone, e))
     }
 
     fn record_missed_writes_locked(&self) -> ChunkletResult<()> {

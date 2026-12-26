@@ -124,17 +124,19 @@ impl Pool {
         let mut set_committed = vec![false; plan.moved.len()];
         let backfill = Backfill::new(self, &runtime, &before, &progress);
         let result = backfill.and_then(|b| b.run(&plan.desc, &mut set_committed));
-        if let Err(e) = result {
+        if result.is_err() {
             // The shadows of the sets that did commit are members now. `io_lock` first
             // waits for the writes that still forward to the others.
             let _commit = self.manifest_lock.lock();
             let _io = runtime.io_lock.write();
             *runtime.rebuild.write() = None;
             reclaim_uncommitted_shadows(&progress, &set_committed);
-            return Err(e);
+        } else {
+            *runtime.rebuild.write() = None;
         }
-        *runtime.rebuild.write() = None;
-        Ok(n_moved)
+        // There are sets that have all their members now.
+        self.resync_ld(&before.desc, &runtime, false);
+        result.map(|()| n_moved)
     }
 
     pub(super) fn before_a_move(&self, ld_id: LdId) -> Option<Before> {

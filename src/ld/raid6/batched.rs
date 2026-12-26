@@ -313,6 +313,11 @@ impl LdRaid6 {
             self.r6_fill_in_lost(seg)?;
         }
 
+        let intent_started = Instant::now();
+        let intent = self.faults.begin_write(&self.desc, &self.members, &stripe_keys)?;
+        // It has a counter of its own, so it is not part of the phase that begins here.
+        let read_at = read_at + intent_started.elapsed();
+
         // Phases 2+3. Each segment is its own redundancy group.
         let results = if self.pipeline_eligible(&segs) {
             // Interleaved: compute one segment's P/Q, hand its strips to the
@@ -353,7 +358,9 @@ impl LdRaid6 {
                 group_of.resize(writes.len(), gi as u32);
             }
             let result = self.absorb(&writes, &results, &group_of, |g| segs[g as usize].set_idx);
-            self.faults.note_parity(&stripe_keys, result)?;
+            self.faults.note_parity(&stripe_keys, intent, result)?;
+        } else {
+            self.faults.note_parity(&stripe_keys, intent, Ok(()))?;
         }
         let total = wp::record_since(&wp::R6_TOTAL_NS, call_started);
         wp::record_max(

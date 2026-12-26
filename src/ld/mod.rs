@@ -16,6 +16,7 @@
 pub mod degrade;
 pub mod descriptor;
 mod exact_lock;
+pub(crate) mod intent;
 pub mod gf256;
 pub mod mirror;
 pub mod parity;

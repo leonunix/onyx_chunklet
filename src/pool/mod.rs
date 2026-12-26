@@ -22,6 +22,8 @@
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod write_crash_tests;
 mod backfill;
 mod cpg;
 mod discard;
@@ -37,6 +39,7 @@ mod placement;
 mod rebalance;
 mod rebuild;
 mod reintegrate;
+mod resync;
 mod room;
 mod scrub;
 mod view;
@@ -50,6 +53,7 @@ pub use pace::{RecoveryPriority, RecoveryStatus, RecoveryWork};
 pub use rebalance::{RebalanceOptions, RebalanceReport};
 pub use rebuild::RebuildReport;
 pub use reintegrate::ReintegrateReport;
+pub use resync::ResyncReport;
 pub use room::RecoveryRoom;
 pub use scrub::{ScrubMismatch, ScrubMismatchKind, ScrubReport};
 
@@ -111,6 +115,7 @@ pub struct Pool {
     /// chunklet tests) sends simply accumulate harmlessly.
     faults: FaultReporter,
     suspect_rx: Receiver<SuspectMember>,
+    recovered_writes: Mutex<ResyncReport>,
     /// Per-LD lock-group-shift overrides supplied at open time, kept so the
     /// create-LD path ([`ld_ops::commit_new_ld`]) builds its `LdRuntime` under
     /// the same policy as the ones built by [`build_ld_runtime`].
@@ -550,6 +555,7 @@ impl Pool {
             keep_recovery_room: AtomicBool::new(true),
             faults,
             suspect_rx,
+            recovered_writes: Mutex::default(),
             lock_group_overrides,
         });
         pool.faults.attach(pool.me.clone());

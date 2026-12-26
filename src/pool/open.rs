@@ -261,6 +261,7 @@ impl Pool {
             }
         }
         pool.suspect_failed_commits(&converged);
+        pool.recover_writes();
         Ok(pool)
     }
 }

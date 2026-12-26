@@ -33,10 +33,11 @@ use parking_lot::Mutex;
 
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::backend::StripWrite;
+use crate::ld::intent::{WriteIntent, WriteIntents};
 use crate::ld::LdDescriptor;
 use crate::pd::PhysicalDisk;
 use crate::pool::Pool;
-use crate::types::{LdMember, PdId};
+use crate::types::{LdId, LdMember, PdId};
 
 /// A member that failed a runtime write and should be isolated (`mark_pd_failed`)
 /// so subsequent IO reopens degraded and a rebuild-to-spare restores redundancy.
@@ -98,8 +99,13 @@ pub(crate) struct FaultReporter {
     pub unrecorded: Arc<RareSet<PdId>>,
     /// Members of this LD, by PD and chunklet. See `Pool::record_missed_members`.
     pub unrecorded_members: Arc<RareSet<(PdId, u32)>>,
-    /// See [`Self::note_parity`].
-    torn: Arc<RareSet<u64>>,
+    /// Stripes whose parity is not reliable, see [`Self::note_parity`].
+    pub torn: Arc<RareSet<u64>>,
+    /// Stripes that are fine as long as a lost member stays away. As long as it is not on disk
+    /// that it missed something, it can come back with what it had. Then they have to be looked
+    /// at again. See `Pool::settle_rechecks`.
+    pub recheck: Arc<RareSet<u64>>,
+    pub intents: Arc<WriteIntents>,
     pool: Arc<OnceLock<Weak<Pool>>>,
 }
 
@@ -115,12 +121,14 @@ impl FaultReporter {
         Self {
             unrecorded_members: Arc::default(),
             torn: Arc::default(),
+            recheck: Arc::default(),
             ..self.clone()
         }
     }
 
     /// Until then no other set of the pool is asked before a PD is left out.
     pub fn attach(&self, pool: Weak<Pool>) {
+        self.intents.attach(pool.clone());
         let _ = self.pool.set(pool);
     }
 
@@ -159,6 +167,20 @@ impl FaultReporter {
         }
     }
 
+    /// [`WriteIntents::begin`], for a write that ends with [`Self::note_parity`].
+    pub fn begin_write(
+        &self,
+        desc: &LdDescriptor,
+        members: &[Option<Arc<PhysicalDisk>>],
+        stripes: &[u64],
+    ) -> ChunkletResult<WriteIntent<'_>> {
+        let n = desc.set_size as usize;
+        let first = stripes.first().map_or(0, |stripe| (stripe >> 32) as usize);
+        let set = members.iter().skip(first * n).take(n).flatten();
+        let pds = set.filter(|pd| !pd.is_out_of_date()).cloned().collect();
+        self.intents.begin(desc, pds, stripes)
+    }
+
     /// Note what `result`, of a write to `stripes` that the caller still has locked,
     /// says about their parity.
     ///
@@ -166,11 +188,19 @@ impl FaultReporter {
     /// members are not left out then, so when they answer again the stripe looks
     /// good. Until its parity is computed from all of its data, no write may derive
     /// it from the old one: that would be wrong for good, and acknowledged.
+    ///
+    /// After a write that left out a member the stripes are fine without that one, but
+    /// it is not on disk yet who that is.
     pub fn note_parity(
         &self,
         stripes: &[u64],
+        intent: WriteIntent<'_>,
         result: ChunkletResult<()>,
     ) -> ChunkletResult<()> {
+        let left_out = !self.unrecorded.is_empty() || !self.unrecorded_members.is_empty();
+        if result.is_ok() && left_out {
+            self.recheck.update(|recheck| recheck.extend(stripes));
+        }
         if result.is_err() {
             self.torn.update(|torn| torn.extend(stripes));
         } else if !self.torn.is_empty() {
@@ -178,9 +208,32 @@ impl FaultReporter {
                 for stripe in stripes {
                     torn.remove(stripe);
                 }
+                self.forget_records(intent.ld, torn);
             });
         }
+        intent.finish(result.is_ok() && !left_out);
+        if result.is_err() || left_out {
+            let pool = self.pool.get().and_then(Weak::upgrade);
+            if let (Some(ld), Some(pool)) = (self.intents.ld_to_merge(), pool) {
+                pool.merge_records(ld);
+            }
+        }
         result
+    }
+
+    /// Let go of the records that are kept for the LD, if nothing is left to look at. Both are
+    /// locked meanwhile: a write adds its stripes to one of them first, and keeps its record then.
+    pub fn forget_records(&self, ld: LdId, torn: &BTreeSet<u64>) {
+        self.recheck.update(|recheck| {
+            if torn.is_empty() && recheck.is_empty() {
+                self.intents.forget(ld);
+            }
+        });
+    }
+
+    /// A lost member comes back with what it had. No write is running.
+    pub fn distrust_rechecks(&self) {
+        self.torn.update(|torn| torn.extend(self.recheck.all()));
     }
 
     pub fn is_any_torn(&self, stripes: &[u64]) -> bool {

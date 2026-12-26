@@ -71,7 +71,9 @@ impl Pool {
     /// expect on it: once anything was written without it, rebuild its LDs and
     /// [`Pool::reintegrate_wipe`] it instead.
     pub fn clear_pd_failed(&self, pd_id: PdId) -> ChunkletResult<()> {
-        self.set_pd_failed_flag(pd_id, false)
+        self.set_pd_failed_flag(pd_id, false)?;
+        self.resync();
+        Ok(())
     }
 
     /// Whether a rebuild of the LD that `member` belongs to would replace it.
@@ -294,8 +296,9 @@ impl Pool {
         let entry = view.pd_list.iter_mut().find(|e| e.pd_id == pd_id);
         let entry = entry.expect("checked above");
         let before = entry.flags;
+        let lost_cache = self.pd(pd_id).is_some_and(|pd| pd.check_cache().is_err());
         if failed {
-            entry.flags |= pool_pd_flags::FAILED;
+            entry.flags |= if lost_cache { RECORDED } else { pool_pd_flags::FAILED };
         } else {
             // An LD without redundancy takes no write that skips a member.
             let s = self.state.read();
@@ -303,8 +306,9 @@ impl Pool {
                 !matches!(desc.raid_level, RaidLevel::Plain | RaidLevel::Raid0)
                     && desc.members.iter().any(|m| m.pd == pd_id)
             });
-            let missed =
-                before & pool_pd_flags::MISSED_WRITES != 0 || s.pds[&pd_id].is_out_of_date();
+            let missed = lost_cache
+                || before & pool_pd_flags::MISSED_WRITES != 0
+                || s.pds[&pd_id].is_out_of_date();
             if missed && has_strips {
                 return Err(ChunkletError::Invariant(format!(
                     "PD {} missed writes, its data is out of date: rebuild its LDs first",
@@ -318,6 +322,10 @@ impl Pool {
             // To clear the mark the PD itself has to take it back.
             let must_land = (!failed).then_some(pd_id);
             self.commit_view(&view, &BitmapEdits::new(), must_land)?;
+        }
+        if !failed {
+            // First: once it is not in there, `settle_rechecks` takes it for gone.
+            affected.iter().for_each(|(_, runtime)| runtime.faults.distrust_rechecks());
         }
         self.faults.unrecorded.update(|unrecorded| {
             if !failed || now & RECORDED == RECORDED {

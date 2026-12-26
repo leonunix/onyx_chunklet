@@ -597,6 +597,7 @@ fn submit_required_flushes(
     if required.is_empty() {
         return Ok(());
     }
+    required.iter().try_for_each(|pd| pd.check_cache())?;
     submit(&required)
 }
 
@@ -621,12 +622,12 @@ fn submit_flush_chunk(ring: &mut IoUring, pds: &[Arc<PhysicalDisk>]) -> Chunklet
         ))));
     }
     let mut first_err = None;
-    for result in completions.results.into_iter().flatten() {
-        if result < 0 && first_err.is_none() {
-            first_err = Some(ChunkletError::Io(std::io::Error::from_raw_os_error(
-                -result,
-            )));
-        }
+    for (pd, result) in pds.iter().zip(completions.results) {
+        let Some(result) = result.filter(|result| *result < 0) else {
+            continue;
+        };
+        pd.lose_cache();
+        first_err.get_or_insert(ChunkletError::Io(std::io::Error::from_raw_os_error(-result)));
     }
     first_err.map_or(Ok(()), Err)
 }

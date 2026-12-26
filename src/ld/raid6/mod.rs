@@ -434,11 +434,12 @@ impl LdRaid6 {
     /// report them for fast isolation, and surface an error only when the pool
     /// cannot do without them (see [`crate::ld::degrade`]).
     fn submit_set_absorb(&self, ops: Vec<StripWrite<'_>>, set_idx: usize) -> ChunkletResult<()> {
+        let stripe = self.stripe_key(set_idx, ops[0].in_chunklet_off);
+        let intent = self.faults.begin_write(&self.desc, &self.members, &[stripe])?;
         let results = submit_strip_writes_detailed(&ops);
         let group_of = vec![0u32; ops.len()];
-        let stripe = self.stripe_key(set_idx, ops[0].in_chunklet_off);
         let result = self.absorb(&ops, &results, &group_of, |_| set_idx);
-        self.faults.note_parity(&[stripe], result)
+        self.faults.note_parity(&[stripe], intent, result)
     }
 
     fn absorb(

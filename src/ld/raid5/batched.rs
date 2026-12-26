@@ -239,9 +239,10 @@ impl LdRaid5 {
             self.r5_collect_writes(seg, &mut writes);
             group_of.resize(writes.len(), gi as u32);
         }
+        let intent = self.faults.begin_write(&self.desc, &self.members, &stripe_keys)?;
         let results = submit_strip_writes_detailed(&writes);
         let result = self.absorb(&writes, &results, &group_of, |g| segs[g as usize].set_idx);
-        self.faults.note_parity(&stripe_keys, result)
+        self.faults.note_parity(&stripe_keys, intent, result)
     }
 
     /// Append `seg`'s RMW reads (into its owned scratch) to the shared batch.
