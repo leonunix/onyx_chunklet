@@ -79,7 +79,7 @@ impl RawDevice {
             .open(path)
         {
             Ok(f) => Ok((f, true)),
-            Err(_) => {
+            Err(direct_error) => {
                 let f = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -88,6 +88,11 @@ impl RawDevice {
                         path: path.to_path_buf(),
                         reason: format!("open: {}", e),
                     })?;
+                tracing::warn!(
+                    "{} does not take O_DIRECT ({direct_error}): its writes go through the page \
+                     cache, and every flush has to wait for them",
+                    path.display()
+                );
                 Ok((f, false))
             }
         }

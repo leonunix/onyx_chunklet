@@ -174,6 +174,20 @@ pub trait LogicalDisk: Send + Sync {
         Ok(HealthyRead::Unsupported)
     }
 
+    /// How many copies of its data the LD keeps, each of which [`Self::read_copy`]
+    /// can read. 1 = nothing but [`Self::read_at`] to read with.
+    fn copies(&self) -> usize {
+        1
+    }
+
+    /// [`Self::read_at`] from the given copy. For a caller with checksums of its own that
+    /// found wrong bytes: this LD has none and cannot tell which copy is right. What is on
+    /// a disk that is out of use comes from another copy, so that two missing disks do not
+    /// leave holes in all of them. A read error of a disk in use is returned as it is.
+    fn read_copy(&self, _copy: usize, offset: u64, buf: &mut [u8]) -> ChunkletResult<()> {
+        self.read_at(offset, buf)
+    }
+
     /// Whether this LD's healthy reads skip the range lock only after
     /// [`crate::Pool::set_unlocked_reads`] named it, instead of with the
     /// process-wide switch. Mirrors: one pool can hold several with different

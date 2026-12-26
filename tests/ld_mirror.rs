@@ -602,3 +602,61 @@ fn rtd_concurrent_out_of_order_read_many_vs_write_many_no_deadlock() {
         r.join().unwrap();
     }
 }
+
+/// What the caller's checksums need to get at the good copy: a mirror that has wrong
+/// bytes in one copy hands out either.
+#[test]
+fn each_copy_can_be_read_on_its_own() {
+    let dir = TempDir::new().unwrap();
+    let (pool, _) = make_pool(&dir, &["pd0", "pd1", "pd2", "pd3"]);
+    // Two sets per row: the read crosses from one to the other at every strip.
+    let id = pool.create_ld(LdSpec::mirror(2, 2, 1, 0)).unwrap();
+    let ld = pool.open_ld(id).unwrap();
+    assert_eq!(ld.copies(), 2);
+    let payload: Vec<u8> = (0..64 << 10).map(|i| (i % 251) as u8).collect();
+    ld.write_at(0, &payload).unwrap();
+
+    // The second copy of the first set goes bad, in its second strip.
+    let member = pool.find_ld(id).unwrap().members[1];
+    let block = BLOCK_SIZE as usize;
+    pool.pd(member.pd)
+        .unwrap()
+        .write_chunklet_user(member.chunklet_index, BLOCK_SIZE as u64, &vec![0xee; block])
+        .unwrap();
+
+    let mut buf = vec![0u8; payload.len()];
+    ld.read_copy(0, 0, &mut buf).unwrap();
+    assert_eq!(buf, payload);
+    ld.read_copy(1, 0, &mut buf).unwrap();
+    let bad = 2 * block..3 * block;
+    assert!(buf[bad.clone()].iter().all(|byte| *byte == 0xee));
+    buf[bad.clone()].copy_from_slice(&payload[bad]);
+    assert_eq!(buf, payload);
+}
+
+/// The first copy of one set and the second one of the other are gone: neither copy is
+/// complete, and all of it is there.
+#[test]
+fn what_a_copy_has_on_a_missing_disk_comes_from_the_other() {
+    let dir = TempDir::new().unwrap();
+    // More disks than the LD uses, so that a pool without two of them still opens.
+    let (pool, paths) = make_pool(&dir, &["pd0", "pd1", "pd2", "pd3", "pd4", "pd5"]);
+    let id = pool.create_ld(LdSpec::mirror(2, 2, 1, 0)).unwrap();
+    let payload: Vec<u8> = (0..64 << 10).map(|i| (i % 251) as u8).collect();
+    let ld = pool.open_ld(id).unwrap();
+    ld.write_at(0, &payload).unwrap();
+    let members = pool.find_ld(id).unwrap().members;
+    let path = |member: usize| pool.pd(members[member].pd).unwrap().path().to_path_buf();
+    let gone = [path(0), path(3)];
+    drop((ld, pool));
+
+    let left = paths.iter().filter(|path| !gone.contains(path));
+    let left = left.map(|path| RawDevice::open(path).unwrap()).collect();
+    let pool = Pool::open_with_missing(left).unwrap();
+    let ld = pool.open_ld(id).unwrap();
+    for copy in 0..2 {
+        let mut buf = vec![0u8; payload.len()];
+        ld.read_copy(copy, 0, &mut buf).unwrap();
+        assert_eq!(buf, payload);
+    }
+}

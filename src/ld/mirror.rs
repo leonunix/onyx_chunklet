@@ -664,6 +664,37 @@ impl LogicalDisk for LdMirror {
         true
     }
 
+    fn copies(&self) -> usize {
+        self.desc.set_size as usize
+    }
+
+    fn read_copy(&self, copy: usize, offset: u64, buf: &mut [u8]) -> ChunkletResult<()> {
+        self.ensure_aligned(offset, buf.len())?;
+        let mut layout = Vec::new();
+        self.for_each_segment(offset, buf.len(), |row, set, off_in_c, range| {
+            let members = self.member_indices_for(row, set);
+            let mut from_copy = members.clone().cycle().skip(copy).take(members.len());
+            let member = from_copy.find(|member| self.members[*member].is_some());
+            let Some(member) = member else {
+                return Err(ChunkletError::Invariant(format!(
+                    "Mirror set (row={row}, set={set}) has no live copy"
+                )));
+            };
+            let pd = self.members[member].clone().expect("found above");
+            let chunklet_index = self.desc.members[member].chunklet_index;
+            layout.push((pd, chunklet_index, off_in_c, range.len()));
+            Ok(())
+        })?;
+        let mut rest = buf;
+        let mut reads = Vec::with_capacity(layout.len());
+        for (pd, chunklet_index, in_chunklet_off, len) in layout {
+            let (data, tail) = rest.split_at_mut(len);
+            rest = tail;
+            reads.push(StripRead { pd, chunklet_index, in_chunklet_off, data });
+        }
+        parallel_strip_reads(&mut reads)
+    }
+
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()> {
         self.ensure_aligned(offset, buf.len())?;
         // A single contiguous op walks distinct strips, so its segments never

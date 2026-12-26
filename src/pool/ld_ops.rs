@@ -196,6 +196,19 @@ impl LogicalDisk for RuntimeLogicalDisk {
         self.inner.read_many_at(ops)
     }
 
+    fn copies(&self) -> usize {
+        self.inner.copies()
+    }
+
+    fn read_copy(&self, copy: usize, offset: u64, buf: &mut [u8]) -> ChunkletResult<()> {
+        self.runtime.check_open(self.id(), self.opened_epoch)?;
+        let _lifecycle = self.runtime.io_lock.read();
+        let (first, last) = self.range_keys(offset, buf.len());
+        let _range = self.runtime.range_locks.read_key_range(first, last);
+        self.runtime.check_open(self.id(), self.opened_epoch)?;
+        self.inner.read_copy(copy, offset, buf)
+    }
+
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()> {
         self.record_missed_writes()?;
         self.runtime.check_open(self.id(), self.opened_epoch)?;
