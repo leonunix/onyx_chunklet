@@ -86,7 +86,7 @@ impl Pool {
     }
 
     /// See [`PhysicalDisk::try_discard`].
-    fn try_discard_on(&self, pd: &PhysicalDisk) {
+    pub(super) fn try_discard_on(&self, pd: &PhysicalDisk) {
         let _commit = self.manifest_lock.lock();
         if !self.may_discard_on(pd) {
             return;

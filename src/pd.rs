@@ -74,8 +74,9 @@ pub struct PhysicalDisk {
     /// `cfg(test)`, so integration fault-injection tests can drive the
     /// reconstruct-on-read path uniformly — the fast read, sibling reads, and
     /// RAID5/6 parity survivor reads all funnel through `read_chunklet_user`).
-    /// Default false; never consulted on the write path.
-    read_faulting: std::sync::atomic::AtomicBool,
+    /// The number of milliseconds that it takes to fail, plus one. Default 0, no
+    /// fault; never consulted on the write path.
+    read_faulting: std::sync::atomic::AtomicU64,
     out_of_date: OutOfDate,
     discarded: Discarded,
     /// See [`PhysicalDisk::set_unreliable`].
@@ -213,7 +214,7 @@ impl PhysicalDisk {
             state: RwLock::new(state),
             numa_node: parking_lot::RwLock::new(numa_node),
             backend: parking_lot::RwLock::new(default_backend()),
-            read_faulting: std::sync::atomic::AtomicBool::new(false),
+            read_faulting: std::sync::atomic::AtomicU64::new(0),
             out_of_date: OutOfDate::default(),
             discarded: Discarded::default(),
             unreliable: AtomicBool::new(false),
@@ -276,7 +277,7 @@ impl PhysicalDisk {
             state: RwLock::new(state),
             numa_node: parking_lot::RwLock::new(numa_node),
             backend: parking_lot::RwLock::new(default_backend()),
-            read_faulting: std::sync::atomic::AtomicBool::new(false),
+            read_faulting: std::sync::atomic::AtomicU64::new(0),
             out_of_date: OutOfDate::default(),
             discarded: Discarded::default(),
             unreliable: AtomicBool::new(false),
@@ -304,7 +305,13 @@ impl PhysicalDisk {
     /// not consulted on the write path.
     pub fn set_read_faulting(&self, on: bool) {
         self.read_faulting
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+            .store(on.into(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The same for a disk that takes that long over it.
+    pub fn set_read_faulting_after(&self, wait: std::time::Duration) {
+        self.read_faulting
+            .store(wait.as_millis() as u64 + 1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn numa_node(&self) -> Option<u16> {
@@ -593,10 +600,9 @@ impl PhysicalDisk {
         offset: u64,
         buf: &mut [u8],
     ) -> ChunkletResult<()> {
-        if self
-            .read_faulting
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let fault = self.read_faulting.load(std::sync::atomic::Ordering::Relaxed);
+        if fault > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(fault - 1));
             return Err(ChunkletError::Device {
                 path: self.raw.path().to_path_buf(),
                 reason: "injected read fault (set_read_faulting)".into(),

@@ -58,7 +58,9 @@ LD 暴露给上层的形状 = **线性虚拟设备**（`read_at` / `write_at` / 
 | ld/ | `src/ld/` | `LogicalDisk` trait + raid0/raid1/raid5/raid6 实现 + stripe 计算 |
 | cpg | `src/cpg.rs` | `Cpg`：声明式池策略 + 按需扩 LD（Phase 7） |
 | spare | `src/spare.rs` | spare 池 + rebuild 调度 + 多对多 worker |
-| repair | `src/repair.rs` | scrub / parity verify / bad chunklet 隔离 |
+| scrub | `src/pool/scrub.rs` | 整条读出来比较；读不出来的补写，对不上的只报告，交给有校验值的上层 |
+| 带校验的读 | `src/pool/checked.rs` + `src/ld/solve.rs` | 上层说"读到的不对"时，逐个试别的盘能推出的答案 |
+| 清零 | `src/pool/zero.rs` | 新 LD 用到的 chunklet 先变成全零 |
 | metrics | `src/metrics.rs` | 运行时计数器/延迟累计，供 soak 和诊断脚本读取 |
 | testing | `src/testing/` | 故障注入点（IO error / partial write）+ sparse-file harness |
 | bin | `src/bin/` | `chunkletctl`（CLI）+ `chunklet-soak`（standalone soak） |
@@ -161,6 +163,26 @@ offset 1 MiB       : 第一个 chunklet 起始
 - **已知限制**：校验不可信的条带（`Pool::unreliable_stripes`）还没修好又坏了盘，或**缺着盘时崩溃**，降级读和
   重建会从不可信的校验算出错数据，不报错（报错会让重建永远做不完）。drain 时一个 set 读失败超过
   `MAX_FAILED_COPIES` 次、其余改为重算，也一样。靠上层 CRC 发现。
+
+### 盘不报错但给错数据（scrub 和带校验的读，2026-12-28 起）
+
+- **scrub 只补写读不出来的块（而且其余的都要对得上）；对不上的一律不改，看起来再明显也不行**，只报告
+  （`ScrubMismatch::repaired = false`），由上层用校验值判断。两个反例（`ld::solve` 的 `what_looks_clear_is_not`）：
+  往错的条里写过一部分，错就进了 P 和 Q，看起来像那条数据错了，其实它已经对了；旁边有一条悄悄错着的时候换盘重建，新算出来的也错，
+  跟用过的 P 对得上，只有 Q 还知道真相，看起来却像 Q 坏了。三副本镜像同理：从错的那份重建出来的，和错的凑成多数。
+- 补写后读回来还是不对才标 `Bad`；整块盘读不了不算 scrub 的事。
+- **`LogicalDisk::read_checked`**：调用者有校验值。读到的不对时，逐个试"哪几条错了"的答案，调用者说对就用它。
+  **写回盘上的只有调用者要的那几块里、校验值管到的那一段**（`mend`：块的头尾能不动就不动），同一条带的别的数据和校验条都不碰：
+  条带里有两处错时，算出来的答案在这里对、在别处可能正好是错的。等条带里的数据都确认过，再 `Pool::make_parity_fit` 从数据重算校验
+  （返回 `skipped` = 有读不出来的或缺盘的条带，没动）。
+  读到的对了、但条带本身不一致时，条带记在 `Pool::take_damaged_stripes` 里（只在内存），onyx 尽快整条核对：剩下的错加上一块坏盘就可能超过两处。
+- 盘很慢才报错时不能一块一块等下去（写入在等条带锁）：每块盘累计 1 秒（`PATIENCE`）就不再问它。
+- 它们都在 `io_lock.read()` 和条带锁下做，不和写入抢；scrub 按段放锁，前台最多等一段。缺成员的 set 跳过并计数。
+- 修复不登记写前记录：它只把条带改得更接近正确，改到一半崩溃，剩下的下次照样能发现、能修。
+- **新 LD（和扩容的部分）用到的 chunklet 先清零**（`zero.rs`）：小写入是按"旧校验加变化量"改的，初始校验不对就一直不对，
+  坏盘时才发现数据算不出来。能靠 discard 变零的读回确认，不行就写零。清零是一轮一轮做的，每轮都要确认盘还是原来那块（`Arc` 相同、没有
+  `Failed`）：盘可能中途坏了又换回来，同一个位置已经有别的数据。盘 discard 之后不保证是零的，discard 过就不能再当它是零。
+- 改这些跑 `ld::solve`、`pool::checked` 的单元测试、`tests/scrub.rs`、`tests/fresh_ld_parity.rs`。
 
 ### 写前记录（崩溃后只核对写到一半的条带）
 

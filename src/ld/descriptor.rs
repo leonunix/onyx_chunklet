@@ -57,7 +57,8 @@ use std::convert::TryInto;
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::superblock::MAX_BODY_BYTES;
 use crate::types::{
-    HaDomain, LdId, LdMember, LdRole, PdId, RaidLevel, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE,
+    HaDomain, LdId, LdMember, LdRole, PdId, RaidLevel, BLOCK_SIZE, CHUNKLET_HEADER_BYTES,
+    CHUNKLET_SIZE,
 };
 
 const DESC_HEADER_BYTES: usize = 36;
@@ -90,6 +91,14 @@ pub struct LdDescriptor {
     pub strip_size_log2: u8,
     pub ha_domain: HaDomain,
     pub members: Vec<LdMember>,
+}
+
+/// A byte of an LD: the set, the data strip in it, and how far into its chunklet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub set_idx: usize,
+    pub pos: usize,
+    pub in_chunklet_off: u64,
 }
 
 impl LdDescriptor {
@@ -194,6 +203,72 @@ impl LdDescriptor {
                 row_size * num_rows * data_per_set * usable_per_chunklet
             }
         })
+    }
+
+    /// Data strips of a stripe; the copies of a mirror are one.
+    fn data_per_set(&self) -> u64 {
+        match self.raid_level {
+            RaidLevel::Raid5 | RaidLevel::Raid6 => {
+                let n = self.set_size as usize;
+                (n - self.raid_level.tolerance(n)) as u64
+            }
+            _ => 1,
+        }
+    }
+
+    /// Bytes of a strip, and those of a chunklet that are in use.
+    fn strip_and_chunklet(&self) -> ChunkletResult<(u64, u64)> {
+        // One chunklet of a plain LD after the other.
+        if self.raid_level == RaidLevel::Plain {
+            return Ok((CHUNKLET_USER_BYTES, CHUNKLET_USER_BYTES));
+        }
+        let strip = super::compute_strip_bytes(self.strip_size_log2)?;
+        Ok((strip, CHUNKLET_USER_BYTES / strip * strip))
+    }
+
+    /// Where the byte at `offset` of the LD is. Every level puts a stripe on one set, the next
+    /// one on the next set of the row, and goes on to the next row when these are full.
+    pub(crate) fn place_of(&self, offset: u64) -> ChunkletResult<Place> {
+        let (strip, chunklet) = self.strip_and_chunklet()?;
+        let (row_size, data) = (self.row_size as u64, self.data_per_set());
+        let row_bytes = row_size * data * chunklet;
+        let (row, in_row) = (offset / row_bytes, offset % row_bytes);
+        let (stripe, in_stripe) = (in_row / (data * strip), in_row % (data * strip));
+        Ok(Place {
+            set_idx: (row * row_size + stripe % row_size) as usize,
+            pos: (in_stripe / strip) as usize,
+            in_chunklet_off: stripe / row_size * strip + in_stripe % strip,
+        })
+    }
+
+    /// The other way round, for a place in a data strip.
+    pub(crate) fn offset_of(&self, place: Place) -> ChunkletResult<u64> {
+        let (strip, chunklet) = self.strip_and_chunklet()?;
+        let (row_size, data) = (self.row_size as u64, self.data_per_set());
+        let set = place.set_idx as u64;
+        let stripe = place.in_chunklet_off / strip * row_size + set % row_size;
+        let in_stripe = place.pos as u64 * strip + place.in_chunklet_off % strip;
+        Ok(set / row_size * (row_size * data * chunklet) + stripe * (data * strip) + in_stripe)
+    }
+
+    /// The parts of the LD, as offset and length, whose data is in this range of the chunklets
+    /// of a set. The range is of whole blocks.
+    pub fn data_in(&self, set_idx: usize, in_chunklet_off: u64, len: u64) -> ChunkletResult<Vec<(u64, u64)>> {
+        let mut blocks = Vec::new();
+        for at in (in_chunklet_off..in_chunklet_off + len).step_by(BLOCK_SIZE as usize) {
+            for pos in 0..self.data_per_set() as usize {
+                blocks.push(self.offset_of(Place { set_idx, pos, in_chunklet_off: at })?);
+            }
+        }
+        blocks.sort();
+        let mut parts: Vec<(u64, u64)> = Vec::new();
+        for at in blocks {
+            match parts.last_mut() {
+                Some((start, len)) if *start + *len == at => *len += BLOCK_SIZE,
+                _ => parts.push((at, BLOCK_SIZE)),
+            }
+        }
+        Ok(parts)
     }
 
     pub fn encode(&self) -> ChunkletResult<Vec<u8>> {

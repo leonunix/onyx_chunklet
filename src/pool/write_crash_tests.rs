@@ -373,8 +373,9 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// Crash again and again. Without `intents` that ends once parity does not fit. Returns whether
-/// it did, and how often it was on disk already that disks missed writes.
-fn crash_often(seed: u64, spec: LdSpec, intents: bool) -> (bool, u64) {
+/// it did, how often it was on disk already that disks missed writes, and how many stripes nobody
+/// could repair while disks were away.
+fn crash_often(seed: u64, spec: LdSpec, intents: bool) -> (bool, u64, u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     let make = || make_pool(spec.set_size as usize + 1, spec.clone(), intents);
     let mut t = make();
@@ -429,13 +430,12 @@ fn crash_often(seed: u64, spec: LdSpec, intents: bool) -> (bool, u64) {
         t.data = got;
         let misfits = t.misfits();
         if !intents && !misfits.is_empty() {
-            return (false, left_out);
+            return (false, left_out, unreliable);
         }
         assert_eq!(misfits, [], "{what}");
         t.assert_survives_the_loss_of_disks(&mut rng, &what);
     }
-    assert!(!intents || t.desc.raid_level != RaidLevel::Raid5 || unreliable > 0);
-    (true, left_out)
+    (true, left_out, unreliable)
 }
 
 fn specs() -> [LdSpec; 4] {
@@ -451,12 +451,15 @@ fn specs() -> [LdSpec; 4] {
 #[test]
 fn parity_fits_after_a_crash_in_the_middle_of_writes() {
     let seed = setting("CRASH_SEED", 1);
-    let left_out: u64 = std::thread::scope(|s| {
-        let crash = |(i, spec)| s.spawn(move || crash_often(seed * 100 + i as u64, spec, true).1);
+    let (left_out, unreliable) = std::thread::scope(|s| {
+        let crash = |(i, spec)| s.spawn(move || crash_often(seed * 100 + i as u64, spec, true));
         let all: Vec<_> = specs().into_iter().enumerate().map(crash).collect();
-        all.into_iter().map(|one| one.join().unwrap()).sum()
+        let all = all.into_iter().map(|one| one.join().unwrap());
+        all.fold((0, 0), |sum, one| (sum.0 + one.1, sum.1 + one.2))
     });
-    assert!(left_out > 0);
+    // That it comes to these cases at all. With any other seed it may not.
+    let usual = std::env::var_os("CRASH_SEED").is_none();
+    assert!(!usual || left_out > 0 && unreliable > 0, "{left_out} left out, {unreliable} unreliable");
 }
 
 /// That the test above can fail.
@@ -592,6 +595,35 @@ fn a_write_that_too_many_disks_failed_is_repaired_once_they_work() {
     ld.write_at(at, &vec![9; t.stripe()]).unwrap();
     assert_eq!((t.pool.unreliable_stripes(), t.pool.faults.intents.kept()), (0, 0));
     assert_eq!(t.misfits(), []);
+}
+
+/// To make the parity fit is wrong for a stripe that nobody was writing: if it does not fit, a
+/// disk has something else than was written, and the parity is needed to repair that.
+#[test]
+fn after_a_proper_end_the_open_leaves_all_stripes_alone() {
+    let mut t = raid6();
+    let half = t.data.len() / 2;
+    let write = |t: &mut TestPool, stripe: usize| {
+        let at = half + stripe * t.stripe();
+        t.data[at..][..BLOCK].fill(stripe as u8);
+        t.pool.open_ld(t.ld).unwrap().write_at(t.offset(at), &t.data[at..][..BLOCK]).unwrap();
+    };
+    (3..9).for_each(|stripe| write(&mut t, stripe));
+    t.pool.note_writes_done().unwrap();
+    t.write_strip(1, 2, 5, &vec![0xEE; t.strip]);
+    assert_eq!(t.reopen(&[]), ResyncReport::default());
+    assert_eq!(t.misfits(), [(1, 5)]);
+    // Only until the next write, and not what is known to be wrong.
+    write(&mut t, 7);
+    assert_eq!(t.reopen(&[]).checked, 1);
+    let disks = PowerCut::install(&t.pool, 1, usize::MAX);
+    disks.broken.lock().extend([t.pd_of(1), t.pd_of(4), t.pd_of(5)]);
+    let at = t.offset(half + 8 * t.stripe());
+    t.pool.open_ld(t.ld).unwrap().write_at(at, &vec![7; t.stripe()]).unwrap_err();
+    disks.broken.lock().clear();
+    t.pool.note_writes_done().unwrap();
+    assert_eq!(t.reopen(&[]).checked, 1);
+    assert_eq!(t.misfits(), [(1, 5)]);
 }
 
 #[test]

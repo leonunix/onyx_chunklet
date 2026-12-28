@@ -1,18 +1,18 @@
-//! Pool::scrub_ld — periodic parity-verify + bad-chunklet quarantine.
+//! Scrubs: reading everything, to find what a disk does not give back as it was written.
 //!
-//! Walks every stripe in the LD and recomputes the expected parity / mirror
-//! relationship from the live data. Where the comparison can pinpoint the
-//! corrupt chunklet (e.g. RAID-5 parity disagrees with data → parity is the
-//! suspect; RAID-6 P-only or Q-only mismatch), the offending chunklet is
-//! marked `Bad` in its PD bitmap. After scrub, `Pool::rebuild_ld` will
-//! treat those Bad chunklets like Failed members and route around them.
+//! That has to be found while the rest of the stripe is still there to repair it from, also in
+//! data that nobody reads. Each stripe is read as a whole and compared.
 //!
-//! Where the scrub finds a mismatch but cannot identify the culprit
-//! (Mirror N=2, RAID-5 silent data corruption, RAID-6 P+Q both wrong), the
-//! mismatch is logged in `ScrubReport::mismatches` and **no** Bad mark is
-//! applied — the user must look at the report and decide.
+//! - What does not read, while all the rest of the stripe fits, is written again in place. If the
+//!   disk does not give that back either, the chunklet is marked `Bad`, and
+//!   [`Pool::rebuild_ld`] replaces it.
+//! - Where the stripe does not fit nothing is written ([`ScrubMismatch::repaired`] is false), also
+//!   if it looks as if one parity or one of three copies was wrong: that can be the only one that
+//!   is right, see `ld::solve`. A caller with checksums can tell: it reads what it has in these
+//!   stripes ([`LdDescriptor::data_in`]) with [`crate::ld::LogicalDisk::read_checked`], and once
+//!   all of that is right it has the parity computed again ([`Pool::make_parity_fit`]).
 //!
-//! For Plain / Raid0, scrub is a no-op (no redundancy → no comparison possible).
+//! For Plain / Raid0, scrub is a no-op (no redundancy, nothing to compare).
 //!
 //! # Concurrency
 //! Foreground IO, rebuilds and admin ops go on during a scrub. One batch at a time
@@ -23,29 +23,41 @@
 //! (`Pool::record_missed_writes`), so it must not be held for a whole scrub.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::error::{ChunkletError, ChunkletResult};
-use crate::ld::degrade::SuspectMember;
+use crate::ld::degrade::{is_runtime_read_fault, SuspectMember};
+use crate::io::{with_io_class, AlignedBuf, IoClass};
 use crate::ld::descriptor::LdDescriptor;
-use crate::ld::{compute_strip_bytes, gf256};
+use crate::ld::solve::{judge, odd_parity, Verdict};
+use crate::ld::{compute_strip_bytes, gf256, parallel_strip_reads, parity, StripRead};
 use crate::pd::PhysicalDisk;
+use crate::pool::checked::{put_strip, PATIENCE};
 use crate::pool::{LdRuntime, PdHealth, Pool};
 use crate::types::{
-    ChunkletState, LdId, LdMember, PdId, RaidLevel, CHUNKLET_HEADER_BYTES, CHUNKLET_SIZE,
+    ChunkletState, LdId, LdMember, PdId, RaidLevel, BLOCK_SIZE, CHUNKLET_HEADER_BYTES,
+    CHUNKLET_SIZE,
 };
 
 /// What one stripe-lock acquisition covers; small for the reason given at
 /// `rebuild::REBUILD_BATCH_BYTES`.
 const SCRUB_BATCH_BYTES: u64 = 256 * 1024;
 const CHUNKLET_USER_BYTES: u64 = CHUNKLET_SIZE - CHUNKLET_HEADER_BYTES;
+const BLOCK: usize = BLOCK_SIZE as usize;
 
 #[derive(Clone, Debug)]
 pub struct ScrubReport {
     pub ld_id: LdId,
     pub batches_checked: u64,
+    /// Stripes that follow each other with the same kind of error are one entry.
     pub mismatches: Vec<ScrubMismatch>,
+    /// Blocks that were written again.
+    pub repaired: u64,
     pub marked_bad: usize,
+    /// Sets that were looked at, or skipped. Less than asked for if the caller ended it.
+    pub sets_done: usize,
     /// Sets that scrub skipped because a redundancy member was missing
     /// (Failed PD or Bad chunklet). Without this counter, the scrub of a
     /// fully-degraded LD reads as "0 batches checked, 0 mismatches" — the
@@ -56,8 +68,12 @@ pub struct ScrubReport {
 #[derive(Clone, Debug)]
 pub struct ScrubMismatch {
     pub set_idx: usize,
+    /// In the user region of the chunklets.
     pub batch_offset: u64,
+    pub len: u64,
     pub kind: ScrubMismatchKind,
+    /// It is right again. If not, the stripes are as they were.
+    pub repaired: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,17 +84,16 @@ pub enum ScrubMismatchKind {
         divergent_count: usize,
         total_copies: usize,
     },
-    /// RAID-5 parity didn't equal XOR of data. Ambiguous: either parity or one
-    /// data member may be corrupt, so scrub logs only and leaves quarantine to
-    /// an operator or a stronger checksum layer.
+    /// RAID-5 parity didn't equal XOR of data. Either the parity or any data
+    /// member may be wrong.
     Raid5ParityMismatch,
-    /// RAID-6: P didn't match (Q did). Marked the P chunklet Bad.
+    /// RAID-6: P didn't match (Q did). It is wrong, or two of the others are.
     Raid6P,
-    /// RAID-6: Q didn't match (P did). Marked the Q chunklet Bad.
+    /// RAID-6: Q didn't match (P did).
     Raid6Q,
-    /// RAID-6: both P and Q mismatched. Cannot identify culprit; logged only.
+    /// RAID-6: both P and Q mismatched, so some data is wrong, or was.
     Raid6Both,
-    /// Plain/Raid0 IO error during scrub (corruption surfacing as read error).
+    /// Some members do not read there.
     IoError(String),
 }
 
@@ -112,32 +127,40 @@ impl ScrubTarget {
 struct SetFindings {
     batches_checked: u64,
     mismatches: Vec<ScrubMismatch>,
+    repaired: u64,
     skipped_degraded: bool,
+    /// The caller does not want to go on.
+    stopped: bool,
     /// Culprits, by their place in the descriptor.
     bad: BTreeMap<usize, LdMember>,
 }
 
 impl Pool {
-    /// Run a scrub pass on the LD. Returns a report summarizing checked
-    /// batches and any mismatches; chunklets identified as the unique
-    /// culprit are marked `Bad` in their PDs' bitmaps before returning.
-    ///
-    /// Scrub does NOT rebuild — the caller follows up with
+    /// Run a scrub pass on the LD, as fast as it goes. Scrub does NOT rebuild — if
+    /// it marked something `Bad`, the caller follows up with
     /// `Pool::rebuild_ld(ld_id)` to restore redundancy onto fresh chunklets.
     pub fn scrub_ld(&self, ld_id: LdId) -> ChunkletResult<ScrubReport> {
-        let runtime = self
-            .state
-            .read()
-            .ld_runtime
-            .get(&ld_id)
-            .cloned()
-            .ok_or_else(|| ChunkletError::Invariant(format!("LD {} runtime not found", ld_id)))?;
+        self.scrub_sets(ld_id, 0..usize::MAX, &|_| true)
+    }
+
+    /// [`Pool::scrub_ld`] for some sets of the LD, those of `sets` that it has. After every
+    /// piece `go_on` gets to know how many bytes were read from the disks. It can wait as long
+    /// as it likes, nothing is locked, or end the scrub.
+    pub fn scrub_sets(
+        &self,
+        ld_id: LdId,
+        sets: Range<usize>,
+        go_on: &dyn Fn(u64) -> bool,
+    ) -> ChunkletResult<ScrubReport> {
+        let runtime = self.runtime_of(ld_id)?;
         let mut target = self.scrub_target(ld_id, &runtime)?;
         let mut report = ScrubReport {
             ld_id,
             batches_checked: 0,
             mismatches: Vec::new(),
+            repaired: 0,
             marked_bad: 0,
+            sets_done: 0,
             sets_skipped_degraded: 0,
         };
         if matches!(
@@ -150,13 +173,18 @@ impl Pool {
 
         // Of those it is known that not the disks are to blame.
         self.resync_ld(&target.desc, &runtime, false);
-        let sets = (target.desc.row_size as usize) * (target.desc.num_rows as usize);
-        for set_idx in 0..sets {
-            let found = self.scrub_set(&runtime, &mut target, set_idx)?;
+        let all = (target.desc.row_size as usize) * (target.desc.num_rows as usize);
+        for set_idx in sets.start..sets.end.min(all) {
+            let found = self.scrub_set(&runtime, &mut target, set_idx, go_on)?;
             report.batches_checked += found.batches_checked;
             report.mismatches.extend(found.mismatches);
+            report.repaired += found.repaired;
             report.sets_skipped_degraded += found.skipped_degraded as usize;
             report.marked_bad += self.commit_bad_marks(ld_id, &runtime, &found.bad)?;
+            if found.stopped {
+                break;
+            }
+            report.sets_done += 1;
         }
         Ok(report)
     }
@@ -183,12 +211,9 @@ impl Pool {
         runtime: &LdRuntime,
         target: &mut ScrubTarget,
         set_idx: usize,
+        go_on: &dyn Fn(u64) -> bool,
     ) -> ChunkletResult<SetFindings> {
-        let check = match target.desc.raid_level {
-            RaidLevel::Mirror => check_mirror,
-            RaidLevel::Raid5 => check_raid5,
-            _ => check_raid6,
-        };
+        let level = target.desc.raid_level;
         let strip = compute_strip_bytes(target.desc.strip_size_log2)?;
         // The rest of a chunklet, less than a strip, is not used.
         let end = CHUNKLET_USER_BYTES / strip * strip;
@@ -215,11 +240,19 @@ impl Pool {
             let keys: Vec<u64> = (off / strip..(off + len).div_ceil(strip))
                 .map(|stripe| ((set_idx as u64) << 32) | stripe)
                 .collect();
-            let _stripes = runtime.stripe_locks.write_keys(&keys);
-            if !check(&members, set_idx, off, len as usize, &mut found)? {
+            let stripes = runtime.stripe_locks.write_keys(&keys);
+            let batch = Batch { runtime, level, set_idx, off, len: len as usize, strip };
+            let read = batch.check(&members, &mut found)?;
+            drop(stripes);
+            drop(io);
+            if read == 0 {
                 break;
             }
             off += len;
+            if !go_on(read) {
+                found.stopped = off < end;
+                break;
+            }
         }
         Ok(found)
     }
@@ -297,7 +330,9 @@ fn scrub_without_redundancy(runtime: &LdRuntime, target: &ScrubTarget, report: &
                 report.mismatches.push(ScrubMismatch {
                     set_idx: i,
                     batch_offset: 0,
+                    len: SCRUB_BATCH_BYTES,
                     kind: ScrubMismatchKind::IoError(e.to_string()),
+                    repaired: false,
                 });
             }
         }
@@ -305,155 +340,232 @@ fn scrub_without_redundancy(runtime: &LdRuntime, target: &ScrubTarget, report: &
     }
 }
 
-// The checks of one batch. The caller holds its stripe locks. `Ok(false)` = done
-// with this set.
-
-/// Read all live copies and compare.
-fn check_mirror(
-    members: &[SetMember],
+/// A part of the stripes of a set. The caller holds their locks.
+struct Batch<'a> {
+    runtime: &'a LdRuntime,
+    level: RaidLevel,
     set_idx: usize,
     off: u64,
     len: usize,
-    found: &mut SetFindings,
-) -> ChunkletResult<bool> {
-    let mut copies: Vec<(Vec<u8>, &SetMember)> = Vec::with_capacity(members.len());
-    for member in members {
-        let (_, m, Some(pd)) = member else { continue };
-        let mut buf = vec![0u8; len];
-        if pd.read_chunklet_user(m.chunklet_index, off, &mut buf).is_ok() {
-            copies.push((buf, member));
+    strip: u64,
+}
+
+/// A member of the set that can be used: place in the descriptor, member, and PD.
+type Usable<'a> = (usize, LdMember, &'a Arc<PhysicalDisk>);
+
+impl Batch<'_> {
+    /// Returns how many bytes were read, 0 if nothing can be said about this set: with a
+    /// member that is lost there is nothing to compare, and a rebuild takes care of it. That is
+    /// counted, so the report distinguishes "scrub clean" from "scrub couldn't run".
+    fn check(&self, members: &[SetMember], found: &mut SetFindings) -> ChunkletResult<u64> {
+        // It can have missed a write since the scrub looked who is there.
+        let usable = |(i, m, pd): &'_ SetMember| {
+            let is_good = pd.as_ref().is_some_and(|pd| pd.is_up_to_date(m.chunklet_index));
+            is_good.then_some((*i, *m))
+        };
+        let there: Vec<(usize, LdMember)> = members.iter().filter_map(usable).collect();
+        let is_enough = match self.level {
+            RaidLevel::Mirror => there.len() >= 2,
+            _ => there.len() == members.len(),
+        };
+        if !is_enough {
+            found.skipped_degraded = true;
+            return Ok(0);
+        }
+        let pd_of = |place: usize| members.iter().find(|(i, _, _)| *i == place)?.2.as_ref();
+        let members: Vec<Usable> =
+            there.into_iter().filter_map(|(i, m)| Some((i, m, pd_of(i)?))).collect();
+        let mut strips = AlignedBuf::new(members.len() * self.len)?;
+        let read = with_io_class(IoClass::Maintenance, || self.read(&members, &mut strips))?;
+        let Some(unread) = read else {
+            found.skipped_degraded = true;
+            return Ok(0);
+        };
+        found.batches_checked += 1;
+        let strips: Vec<&[u8]> = strips.as_slice().chunks_exact(self.len).collect();
+        if unread.is_empty() && self.fits(&strips)? {
+            return Ok((members.len() * self.len) as u64);
+        }
+        // By member, what is to be written again: place in the batch, and content.
+        let mut fixes: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); members.len()];
+        let mut mismatches = Vec::new();
+        for at in (0..self.len).step_by(BLOCK) {
+            let stripe = (self.set_idx as u64) << 32 | (self.off + at as u64) / self.strip;
+            // Known to be wrong, and to be repaired from the data.
+            if self.runtime.faults.is_any_torn(&[stripe]) {
+                continue;
+            }
+            let block = |(pos, strip): (usize, &&'_ [u8])| {
+                (!unread.contains(&(pos, at))).then(|| strip[at..at + BLOCK].to_vec())
+            };
+            let blocks: Vec<Option<Vec<u8>>> = strips.iter().enumerate().map(block).collect();
+            let blocks: Vec<Option<&[u8]>> = blocks.iter().map(|b| b.as_deref()).collect();
+            let is_known = match judge(self.level, &blocks) {
+                Verdict::Fits => continue,
+                Verdict::Lost(changes) => {
+                    changes.into_iter().for_each(|(pos, content)| fixes[pos].push((at, content)));
+                    true
+                }
+                Verdict::Unclear => false,
+            };
+            mismatches.push((at, self.kind(&blocks), is_known));
+        }
+        let failed = self.repair(&members, fixes, found);
+        for (at, kind, mut repaired) in mismatches {
+            repaired &= !failed.contains(&at);
+            self.note(at, kind, repaired, found);
+        }
+        Ok((members.len() * self.len) as u64)
+    }
+
+    /// Read the batch from all members. What does not read is returned as member and offset;
+    /// `None` if a disk takes so long over it that the writes that wait here would notice.
+    fn read(
+        &self,
+        members: &[Usable],
+        strips: &mut AlignedBuf,
+    ) -> ChunkletResult<Option<Vec<(usize, usize)>>> {
+        let bytes = strips.as_mut_slice();
+        let read = |((_, m, pd), data): (Usable, _)| StripRead {
+            pd: Arc::clone(pd),
+            chunklet_index: m.chunklet_index,
+            in_chunklet_off: self.off,
+            data,
+        };
+        let mut reads: Vec<StripRead> =
+            members.iter().copied().zip(bytes.chunks_exact_mut(self.len)).map(read).collect();
+        match parallel_strip_reads(&mut reads) {
+            Ok(()) => return Ok(Some(Vec::new())),
+            Err(e) if is_runtime_read_fault(&e) => {}
+            Err(e) => return Err(e),
+        }
+        drop(reads);
+        let mut unread = Vec::new();
+        for (pos, ((_, m, pd), strip)) in
+            members.iter().zip(bytes.chunks_exact_mut(self.len)).enumerate()
+        {
+            let begun = Instant::now();
+            if pd.read_chunklet_user(m.chunklet_index, self.off, strip).is_ok() {
+                continue;
+            }
+            for (i, block) in strip.chunks_exact_mut(BLOCK).enumerate() {
+                if begun.elapsed() > PATIENCE {
+                    tracing::warn!("scrub: {m:?} takes long to read at {:#x}, and fails", self.off);
+                    self.report(m);
+                    return Ok(None);
+                }
+                let at = i * BLOCK;
+                if pd.read_chunklet_user(m.chunklet_index, self.off + at as u64, block).is_err() {
+                    unread.push((pos, at));
+                }
+            }
+        }
+        // All of it from one disk: that one is gone, or about to be.
+        let blocks = self.len / BLOCK;
+        for (pos, (_, m, _)) in members.iter().enumerate() {
+            if unread.iter().filter(|(at, _)| *at == pos).count() == blocks {
+                self.report(m);
+            }
+        }
+        Ok(Some(unread))
+    }
+
+    /// Have it looked at whether the disk still works.
+    fn report(&self, m: &LdMember) {
+        self.runtime.faults.report(vec![SuspectMember {
+            pd_id: m.pd,
+            chunklet_index: m.chunklet_index,
+        }]);
+    }
+
+    fn fits(&self, strips: &[&[u8]]) -> ChunkletResult<bool> {
+        if self.level == RaidLevel::Mirror {
+            return Ok(strips[1..].iter().all(|copy| *copy == strips[0]));
+        }
+        let k = strips.len() - self.level.tolerance(strips.len());
+        let (mut p, mut q) = (AlignedBuf::uninit(self.len)?, AlignedBuf::uninit(self.len)?);
+        let data: Vec<_> =
+            strips[..k].iter().enumerate().map(|(pos, s)| (*s, gf256::g_pow(pos))).collect();
+        parity::encode_pq(p.as_mut_slice(), q.as_mut_slice(), &data);
+        Ok(p.as_slice() == strips[k] && strips.get(k + 1).is_none_or(|s| *s == q.as_slice()))
+    }
+
+    fn kind(&self, blocks: &[Option<&[u8]>]) -> ScrubMismatchKind {
+        let unread = blocks.iter().filter(|block| block.is_none()).count();
+        match self.level {
+            _ if unread > 0 => ScrubMismatchKind::IoError(format!("{unread} members do not read")),
+            RaidLevel::Mirror => {
+                let votes = |block| blocks.iter().filter(|other| **other == block).count();
+                let most = blocks.iter().map(|block| votes(*block)).max().unwrap_or(0);
+                ScrubMismatchKind::MirrorDivergence {
+                    divergent_count: blocks.len() - most,
+                    total_copies: blocks.len(),
+                }
+            }
+            RaidLevel::Raid5 => ScrubMismatchKind::Raid5ParityMismatch,
+            _ => match odd_parity(blocks) {
+                Some(p) if p == blocks.len() - 2 => ScrubMismatchKind::Raid6P,
+                Some(_) => ScrubMismatchKind::Raid6Q,
+                None => ScrubMismatchKind::Raid6Both,
+            },
         }
     }
-    found.batches_checked += 1;
-    if copies.len() < 2 {
-        // Need at least 2 alive copies to compare.
-        found.skipped_degraded |= off == 0;
-        return Ok(true);
-    }
-    // Find the most common value pattern (by byte equality).
-    let votes = |copy: &[u8]| copies.iter().filter(|(other, _)| other == copy).count();
-    let (majority, max) = copies
-        .iter()
-        .map(|(copy, _)| (copy, votes(copy)))
-        .rev()
-        .max_by_key(|(_, votes)| *votes)
-        .expect("two copies");
-    let divergent: Vec<&SetMember> = copies
-        .iter()
-        .filter(|(copy, _)| copy != majority)
-        .map(|(_, member)| *member)
-        .collect();
-    if divergent.is_empty() {
-        return Ok(true);
-    }
-    found.mismatches.push(ScrubMismatch {
-        set_idx,
-        batch_offset: off,
-        kind: ScrubMismatchKind::MirrorDivergence {
-            divergent_count: divergent.len(),
-            total_copies: copies.len(),
-        },
-    });
-    // Mark only when one byte pattern has a strict majority. A 2-vs-2 split in a
-    // 4-way mirror is ambiguous, just like N=2.
-    if max > copies.len() / 2 {
-        found.bad.extend(divergent.iter().map(|(i, m, _)| (*i, *m)));
-    }
-    Ok(true)
-}
 
-/// Read every member of the set, data first. `None` if one is dead or out of date:
-/// rebuild handles those. That is counted, so the report distinguishes "scrub clean" from "scrub
-/// couldn't run".
-fn read_whole_set(
-    members: &[SetMember],
-    off: u64,
-    len: usize,
-    found: &mut SetFindings,
-) -> ChunkletResult<Option<Vec<Vec<u8>>>> {
-    let usable = |(_, m, pd): &SetMember| {
-        pd.as_ref().is_some_and(|pd| pd.is_up_to_date(m.chunklet_index))
-    };
-    if !members.iter().all(usable) {
-        found.skipped_degraded = true;
-        return Ok(None);
+    /// Write `fixes`, those that follow each other at once. Returns where one was not taken.
+    fn repair(
+        &self,
+        members: &[Usable],
+        fixes: Vec<Vec<(usize, Vec<u8>)>>,
+        found: &mut SetFindings,
+    ) -> Vec<usize> {
+        let mut failed = Vec::new();
+        for ((place, m, pd), fixes) in members.iter().zip(fixes) {
+            let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (at, content) in fixes {
+                match runs.last_mut() {
+                    Some((start, run)) if *start + run.len() == at => run.extend(content),
+                    _ => runs.push((at, content)),
+                }
+            }
+            for (at, run) in runs {
+                // What was computed from the old content for a new member is wrong as well.
+                self.runtime.has_wrong_data(self.set_idx);
+                let off = self.off + at as u64;
+                match put_strip(pd, m.chunklet_index, off, &run) {
+                    Ok(true) => {
+                        found.repaired += (run.len() / BLOCK) as u64;
+                        continue;
+                    }
+                    Ok(false) => {
+                        found.bad.insert(*place, *m);
+                    }
+                    Err(e) => {
+                        tracing::warn!("scrub: {m:?} does not take a repair at {off:#x}: {e}");
+                        self.report(m);
+                    }
+                }
+                failed.extend((at..at + run.len()).step_by(BLOCK));
+            }
+        }
+        failed
     }
-    let mut strips = Vec::with_capacity(members.len());
-    for (_, m, pd) in members {
-        let mut buf = vec![0u8; len];
-        let pd = pd.as_ref().expect("checked above");
-        pd.read_chunklet_user(m.chunklet_index, off, &mut buf)?;
-        strips.push(buf);
-    }
-    found.batches_checked += 1;
-    Ok(Some(strips))
-}
 
-fn check_raid5(
-    members: &[SetMember],
-    set_idx: usize,
-    off: u64,
-    len: usize,
-    found: &mut SetFindings,
-) -> ChunkletResult<bool> {
-    let Some(strips) = read_whole_set(members, off, len, found)? else {
-        return Ok(false);
-    };
-    let mut sum = vec![0u8; len];
-    for strip in &strips {
-        xor_into(&mut sum, strip);
-    }
-    if sum.iter().all(|b| *b == 0) {
-        return Ok(true);
-    }
-    found.mismatches.push(ScrubMismatch {
-        set_idx,
-        batch_offset: off,
-        kind: ScrubMismatchKind::Raid5ParityMismatch,
-    });
-    // RAID-5 cannot identify the bad member from parity mismatch alone. Skip the
-    // rest of this set after logging the first mismatch, but do not mark anything
-    // Bad.
-    Ok(false)
-}
-
-fn check_raid6(
-    members: &[SetMember],
-    set_idx: usize,
-    off: u64,
-    len: usize,
-    found: &mut SetFindings,
-) -> ChunkletResult<bool> {
-    let Some(strips) = read_whole_set(members, off, len, found)? else {
-        return Ok(false);
-    };
-    let k = strips.len() - 2;
-    let mut p = vec![0u8; len];
-    let mut q = vec![0u8; len];
-    for (pos, strip) in strips[..k].iter().enumerate() {
-        xor_into(&mut p, strip);
-        gf256::mul_xor_into(&mut q, strip, gf256::g_pow(pos));
-    }
-    let (kind, culprit) = match (p == strips[k], q == strips[k + 1]) {
-        (true, true) => return Ok(true),
-        (false, true) => (ScrubMismatchKind::Raid6P, Some(&members[k])),
-        (true, false) => (ScrubMismatchKind::Raid6Q, Some(&members[k + 1])),
-        // Ambiguous: log only.
-        (false, false) => (ScrubMismatchKind::Raid6Both, None),
-    };
-    found.mismatches.push(ScrubMismatch {
-        set_idx,
-        batch_offset: off,
-        kind,
-    });
-    found.bad.extend(culprit.map(|(i, m, _)| (*i, *m)));
-    // Nothing more to learn once both parities are to be replaced.
-    Ok(found.bad.len() < 2)
-}
-
-fn xor_into(sum: &mut [u8], strip: &[u8]) {
-    for (s, b) in sum.iter_mut().zip(strip) {
-        *s ^= b;
+    fn note(&self, at: usize, kind: ScrubMismatchKind, repaired: bool, found: &mut SetFindings) {
+        let batch_offset = self.off + at as u64;
+        if let Some(last) = found.mismatches.last_mut() {
+            let follows = last.batch_offset + last.len == batch_offset;
+            if follows && last.kind == kind && last.repaired == repaired {
+                last.len += BLOCK_SIZE;
+                return;
+            }
+        }
+        found.mismatches.push(ScrubMismatch {
+            set_idx: self.set_idx,
+            batch_offset,
+            len: BLOCK_SIZE,
+            kind,
+            repaired,
+        });
     }
 }
 

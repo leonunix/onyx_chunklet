@@ -65,6 +65,9 @@ const MANY_STRIPES: u64 = 4096;
 /// So many more records than were found can have been written, on PDs that are missing.
 const SEQ_ROOM: u64 = 1 << 32;
 
+/// Of a record: RAID6 can lose two PDs.
+const MOST_COPIES: usize = 3;
+
 const MAGIC: &[u8; 8] = b"ONYXWIN1";
 const HEADER_BYTES: usize = 64;
 const RUN_BYTES: usize = 12;
@@ -300,6 +303,23 @@ impl WriteIntents {
         wp::add(&wp::INTENT_CALLS, 1);
         wp::record_since(&wp::INTENT_NS, started);
         Ok(intent)
+    }
+
+    /// Put down that nothing is being written, for as long as nobody begins: the next open has
+    /// nothing to look at then but what is kept.
+    pub fn note_idle(&self) -> ChunkletResult<()> {
+        let Some(pool) = self.pool.get().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        // Or those that wait for it would count.
+        self.flush();
+        let (slots, oldest) = self.take(1, 0)?;
+        let (seq, slot) = slots[0];
+        let record = Record { seq, oldest, ld: LdId::nil(), runs: Vec::new() };
+        let encoded = record.encode(pool.id());
+        let written = encoded.and_then(|r| write_copies(&r, slot, &pool.pds_in_use(), MOST_COPIES));
+        self.done(slots, 0);
+        written
     }
 
     /// `n` free slots, each with its `seq`, and the first record that is not done. `leave` others

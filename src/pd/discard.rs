@@ -38,6 +38,10 @@ struct State {
     /// How much is still to be discarded of the chunklets that were not in use since that
     /// began. It goes from the end to the start.
     left: BTreeMap<u32, u64>,
+    /// The same for what is not certain to read as zeros. A chunklet that nobody has written
+    /// since the pool was opened is not in here, whatever [`PhysicalDisk::is_blank`] says of
+    /// it: that looks at a few blocks only.
+    not_zero: BTreeMap<u32, u64>,
     /// Whether what was discarded reads as zeros, once that was tried.
     gives_zeros: Option<bool>,
     /// Why the disk is not told any more.
@@ -54,7 +58,19 @@ fn is_zero(bytes: &[u8]) -> bool {
 
 impl Discarded {
     pub(super) fn drop_used(&self, now: &Bitmap) {
-        self.0.lock().left.retain(|idx, _| is_unused(now, *idx));
+        let mut state = self.0.lock();
+        state.left.retain(|idx, _| is_unused(now, *idx));
+        state.not_zero.retain(|idx, _| is_unused(now, *idx));
+    }
+}
+
+impl State {
+    fn gives_zeros(&self) -> bool {
+        self.gives_zeros == Some(true) && self.refused.is_none()
+    }
+
+    fn not_zero(&self, chunklet_index: u32) -> u64 {
+        self.not_zero.get(&chunklet_index).copied().unwrap_or(CHUNKLET_SIZE)
     }
 }
 
@@ -102,7 +118,50 @@ impl PhysicalDisk {
             return Err(e);
         }
         state.left.insert(chunklet_index, left - n);
+        if n > 0 && !state.gives_zeros() {
+            // Also where it was made zero before.
+            state.not_zero.remove(&chunklet_index);
+        } else if n > 0 && state.not_zero(chunklet_index) == left {
+            state.not_zero.insert(chunklet_index, left - n);
+        }
         Ok((n, left - n))
+    }
+
+    /// How much of the chunklet may read as something else than zeros.
+    pub(crate) fn not_zero(&self, chunklet_index: u32) -> u64 {
+        self.discarded.0.lock().not_zero(chunklet_index)
+    }
+
+    /// Make the next [`DISCARD_BYTES`] of the chunklet zeros, and return how much is left.
+    /// For a chunklet that nobody has data in; the caller holds `manifest_lock`.
+    pub(crate) fn zero_next(&self, chunklet_index: u32) -> ChunkletResult<u64> {
+        let (left, discards) = {
+            let state = self.discarded.0.lock();
+            (state.not_zero(chunklet_index), state.gives_zeros())
+        };
+        let n = left.min(DISCARD_BYTES);
+        if n == 0 {
+            return Ok(0);
+        }
+        let at = PD_RESERVED_BYTES + chunklet_index as u64 * CHUNKLET_SIZE + left - n;
+        if !(discards && self.raw.discard(at, n).is_ok() && self.reads_zero(at, n)?) {
+            self.raw.write_zeros(at, n)?;
+        }
+        self.discarded.0.lock().not_zero.insert(chunklet_index, left - n);
+        Ok(left - n)
+    }
+
+    /// Whether a disk did what it was told: it is allowed to forget about a discard. That was one
+    /// command, so the ends tell.
+    fn reads_zero(&self, at: u64, len: u64) -> ChunkletResult<bool> {
+        let mut block = AlignedBuf::new(BLOCK_SIZE as usize)?;
+        for at in [at, at + len - BLOCK_SIZE] {
+            self.raw.read_at(block.as_mut_slice(), at)?;
+            if !is_zero(block.as_slice()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Find out whether what is discarded reads as zeros, in a chunklet that nobody has data
@@ -111,6 +170,7 @@ impl PhysicalDisk {
     pub(crate) fn try_discard(&self, chunklet_index: u32) -> ChunkletResult<()> {
         let at = PD_RESERVED_BYTES + (chunklet_index as u64 + 1) * CHUNKLET_SIZE;
         let at = at - TRIED_BYTES as u64;
+        self.discarded.0.lock().not_zero.remove(&chunklet_index);
         let mut buf = AlignedBuf::new(TRIED_BYTES)?;
         buf.as_mut_slice().fill(0xa5);
         self.raw.write_at(buf.as_slice(), at)?;
@@ -146,8 +206,7 @@ impl PhysicalDisk {
 
     /// Whether the disk takes discards, and reads as zeros after them.
     pub(crate) fn gives_zeros(&self) -> bool {
-        let state = self.discarded.0.lock();
-        state.gives_zeros == Some(true) && state.refused.is_none()
+        self.discarded.0.lock().gives_zeros()
     }
 
     /// Discard parts of chunklets that an LD has: chunklet, offset in its user region, and
@@ -198,5 +257,34 @@ impl PhysicalDisk {
             _ => return (done as u32, None),
         };
         (done as u32, Some(problem.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::RawDevice;
+    use crate::types::{PdId, PoolId};
+
+    /// Made zero by writing, as the disk leaves anything there after a discard. Which it gets
+    /// later on, being unused.
+    #[test]
+    fn a_discard_can_end_that_a_chunklet_is_zero() {
+        for gives_zeros in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let raw = RawDevice::open_or_create(&dir.path().join("pd"), 4 << 30).unwrap();
+            let ids = (PoolId::new_v4(), PdId::new_v4());
+            let pd = PhysicalDisk::init(raw, ids.0, ids.1, 0, 1, vec![], 0, vec![], vec![]).unwrap();
+            let idx = pd.unused_chunklets()[0];
+            pd.discarded.0.lock().gives_zeros = Some(gives_zeros);
+            pd.raw.write_at(&[9; 4096], PD_RESERVED_BYTES + idx as u64 * CHUNKLET_SIZE).unwrap();
+            assert_eq!(pd.not_zero(idx), CHUNKLET_SIZE);
+            while pd.zero_next(idx).unwrap() > 0 {}
+            assert_eq!(pd.not_zero(idx), 0);
+            // The header is what shows that it was used.
+            pd.raw.write_at(&[9; 4096], PD_RESERVED_BYTES + idx as u64 * CHUNKLET_SIZE).unwrap();
+            assert!(pd.discard_next(idx).unwrap().0 > 0);
+            assert_eq!(pd.not_zero(idx) == 0, gives_zeros);
+        }
     }
 }

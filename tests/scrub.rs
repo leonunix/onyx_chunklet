@@ -1,12 +1,12 @@
-//! P6 scrub tests: detect parity / mirror divergence and quarantine
-//! culprit chunklets via the bitmap Bad state.
+//! P6 scrub tests: detect parity / mirror divergence, and repair in place what
+//! is wrong beyond doubt.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use onyx_chunklet::io::RawDevice;
-use onyx_chunklet::pool::{LdSpec, ScrubMismatchKind};
-use onyx_chunklet::types::ChunkletState;
+use onyx_chunklet::pool::{LdSpec, ScrubMismatchKind, ScrubReport};
+use onyx_chunklet::types::{ChunkletState, LdId, LdMember};
 use onyx_chunklet::{Pool, PoolConfig};
 use tempfile::TempDir;
 
@@ -48,6 +48,18 @@ fn corrupt_chunklet_user_byte0(pool: &Arc<Pool>, pd_id: onyx_chunklet::PdId, chu
     buf[0] ^= 0xff;
     pd.write_chunklet_user(chunklet_idx, 0, &buf).unwrap();
     pd.sync().unwrap();
+}
+
+/// It is said that one block does not fit, and everything stays as it is: with other damage it
+/// would look the same, and then this one can be all that is right.
+fn assert_untouched(pool: &Pool, id: LdId, member: LdMember, report: &ScrubReport) {
+    assert_eq!(report.mismatches.len(), 1);
+    assert_eq!((report.repaired, report.marked_bad), (0, 0));
+    let (_, bitmap, _) = pool.pd(member.pd).unwrap().snapshot();
+    assert_eq!(bitmap.get(member.chunklet_index).unwrap(), ChunkletState::Used);
+    let again = pool.scrub_ld(id).unwrap().mismatches;
+    assert_eq!((again.len(), &again[0].kind), (1, &report.mismatches[0].kind));
+    assert!(!report.mismatches[0].repaired && !again[0].repaired);
 }
 
 #[test]
@@ -127,7 +139,7 @@ fn raid6_scrub_detects_corrupt_p() {
     let report = pool.scrub_ld(id).unwrap();
     assert_eq!(report.mismatches.len(), 1);
     assert_eq!(report.mismatches[0].kind, ScrubMismatchKind::Raid6P);
-    assert_eq!(report.marked_bad, 1);
+    assert_untouched(&pool, id, p_member, &report);
 }
 
 #[test]
@@ -145,11 +157,11 @@ fn raid6_scrub_detects_corrupt_q() {
     let report = pool.scrub_ld(id).unwrap();
     assert_eq!(report.mismatches.len(), 1);
     assert_eq!(report.mismatches[0].kind, ScrubMismatchKind::Raid6Q);
-    assert_eq!(report.marked_bad, 1);
+    assert_untouched(&pool, id, q_member, &report);
 }
 
 #[test]
-fn mirror_3way_scrub_majority_marks_minority_bad() {
+fn mirror_3way_scrub_does_not_go_by_the_majority() {
     let dir = TempDir::new().unwrap();
     let (pool, _) = make_pool(&dir, 4);
     // 3-way mirror.
@@ -163,14 +175,12 @@ fn mirror_3way_scrub_majority_marks_minority_bad() {
     let target = desc.members[0];
     corrupt_chunklet_user_byte0(&pool, target.pd, target.chunklet_index);
     let report = pool.scrub_ld(id).unwrap();
-    assert!(!report.mismatches.is_empty(), "expected mismatch");
-    assert!(report.marked_bad >= 1);
+    assert_eq!(report.mismatches.len(), 1);
+    assert_untouched(&pool, id, target, &report);
+    let mut got = vec![0; 4096];
     let pd = pool.pd(target.pd).unwrap();
-    let (_, bitmap, _) = pd.snapshot();
-    assert_eq!(
-        bitmap.get(target.chunklet_index).unwrap(),
-        ChunkletState::Bad
-    );
+    pd.read_chunklet_user(target.chunklet_index, 0, &mut got).unwrap();
+    assert_eq!((got[0], got[1]), (0x42 ^ 0xff, 0x42));
 }
 
 #[test]

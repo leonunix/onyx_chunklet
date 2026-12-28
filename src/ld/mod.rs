@@ -24,6 +24,7 @@ pub mod plain;
 pub mod raid0;
 pub mod raid5;
 pub mod raid6;
+pub(crate) mod solve;
 mod stripe_lock;
 
 pub use descriptor::{LdDescriptor, LdList};
@@ -40,6 +41,7 @@ use std::sync::Arc;
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::io::AlignedBuf;
 use crate::pd::PhysicalDisk;
+use crate::pool::{CheckedRead, Settled};
 use crate::types::{LdId, BLOCK_SIZE};
 
 // `StripWrite` and the cross-PD batched-write submission helper live in
@@ -186,6 +188,32 @@ pub trait LogicalDisk: Send + Sync {
     /// leave holes in all of them. A read error of a disk in use is returned as it is.
     fn read_copy(&self, _copy: usize, offset: u64, buf: &mut [u8]) -> ChunkletResult<()> {
         self.read_at(offset, buf)
+    }
+
+    /// [`Self::read_at`] for a caller with a checksum, that has found wrong bytes there: read
+    /// again until `is_good`, with what the parity or the other copies say of the strips that
+    /// may be wrong. What is found that way is written back, so the next read is right. At most
+    /// 1 MiB. `is_good` is called while writes to these stripes wait, up to some thousand times.
+    fn read_checked(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        is_good: &dyn Fn(&[u8]) -> bool,
+    ) -> ChunkletResult<CheckedRead> {
+        self.read_at(offset, buf)?;
+        Ok(if is_good(buf) { CheckedRead::Good } else { CheckedRead::Damaged })
+    }
+
+    /// Show `choose` every copy of the range, and make the others like the one that it picks.
+    /// `None` if it picks none, or the LD keeps no copies: then nothing has changed. Copies on
+    /// disks that are out of use are not shown. At most 1 MiB. Writes to the range wait.
+    fn settle_copies(
+        &self,
+        _offset: u64,
+        _len: usize,
+        _choose: &mut dyn FnMut(&[&[u8]]) -> Option<usize>,
+    ) -> ChunkletResult<Option<Settled>> {
+        Ok(None)
     }
 
     /// Whether this LD's healthy reads skip the range lock only after

@@ -1,6 +1,9 @@
 //! Disk lifecycle, spare management, and recovery orchestration.
 
+use std::sync::Arc;
+
 use crate::error::{ChunkletError, ChunkletResult};
+use crate::pd::PhysicalDisk;
 use crate::pool::view::{BitmapEdits, RECORDED};
 use crate::pool::{PdHealth, Pool};
 use crate::superblock::pool_pd_flags;
@@ -78,10 +81,14 @@ impl Pool {
 
     /// Whether a rebuild of the LD that `member` belongs to would replace it.
     pub fn is_lost(&self, member: &LdMember) -> bool {
+        self.pd_unless_lost(member).is_none()
+    }
+
+    pub(super) fn pd_unless_lost(&self, member: &LdMember) -> Option<Arc<PhysicalDisk>> {
         let s = self.state.read();
         let healthy = s.pd_health.get(&member.pd) == Some(&PdHealth::Healthy);
         let pd = s.pds.get(&member.pd).filter(|_| healthy);
-        !pd.is_some_and(|pd| pd.has_good_data(member.chunklet_index))
+        pd.filter(|pd| pd.has_good_data(member.chunklet_index)).cloned()
     }
 
     pub fn rebalance_spares(&self, spare_pct: u8) -> ChunkletResult<SpareRebalanceReport> {

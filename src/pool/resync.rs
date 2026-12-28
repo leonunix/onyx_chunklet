@@ -179,6 +179,15 @@ impl Pool {
         self.faults.intents.set_on(on);
     }
 
+    /// The caller has no write under way and will not begin one before it lets go of the pool.
+    /// The next open makes the parity fit of all stripes that were being written, as far as it
+    /// is known. That is right after a crash. But where a disk gives back other data than was
+    /// written, the parity is what that can be repaired from. So after this it leaves all stripes
+    /// alone that were written.
+    pub fn note_writes_done(&self) -> ChunkletResult<()> {
+        self.faults.intents.note_idle()
+    }
+
     pub fn write_intents_enabled(&self) -> bool {
         self.faults.intents.is_on()
     }

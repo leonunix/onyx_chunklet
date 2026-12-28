@@ -19,7 +19,7 @@ use crate::ld::{
     compute_strip_bytes, HealthyRead, LdMirror, LdPlain, LdRaid0, LdRaid5, LdRaid6, LogicalDisk,
 };
 use crate::pool::view::BitmapEdits;
-use crate::pool::{LdRuntime, Pool};
+use crate::pool::{CheckedRead, LdRuntime, Pool, Settled};
 use crate::types::{
     ChunkletState, HaDomain, LdId, LdMember, LdRole, PdId, RaidLevel, CHUNKLET_HEADER_BYTES,
     CHUNKLET_SIZE,
@@ -93,7 +93,7 @@ impl RuntimeLogicalDisk {
 
     fn pool(&self) -> ChunkletResult<Arc<Pool>> {
         self.pool.upgrade().ok_or_else(|| {
-            ChunkletError::Invariant(format!("LD {} write on a closed pool", self.id()))
+            ChunkletError::Invariant(format!("LD {}: the pool is closed", self.id()))
         })
     }
 
@@ -207,6 +207,26 @@ impl LogicalDisk for RuntimeLogicalDisk {
         let _range = self.runtime.range_locks.read_key_range(first, last);
         self.runtime.check_open(self.id(), self.opened_epoch)?;
         self.inner.read_copy(copy, offset, buf)
+    }
+
+    fn read_checked(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        is_good: &dyn Fn(&[u8]) -> bool,
+    ) -> ChunkletResult<CheckedRead> {
+        self.runtime.check_open(self.id(), self.opened_epoch)?;
+        self.pool()?.read_checked(self.id(), &self.runtime, offset, buf, is_good)
+    }
+
+    fn settle_copies(
+        &self,
+        offset: u64,
+        len: usize,
+        choose: &mut dyn FnMut(&[&[u8]]) -> Option<usize>,
+    ) -> ChunkletResult<Option<Settled>> {
+        self.runtime.check_open(self.id(), self.opened_epoch)?;
+        self.pool()?.settle_copies(self.id(), &self.runtime, offset, len, choose)
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> ChunkletResult<()> {
@@ -477,13 +497,18 @@ impl Pool {
             }
         }
 
-        let _commit = self.manifest_lock.lock();
-
         let new_id = LdId::new_v4();
-        let desc = self.plan_rows(&spec.without_rows(new_id), spec.num_rows)?;
-
-        self.commit_new_ld(desc)?;
-        Ok(new_id)
+        loop {
+            let commit = self.manifest_lock.lock();
+            let desc = self.plan_rows(&spec.without_rows(new_id), spec.num_rows)?;
+            let not_zero = self.not_zero(&desc.members);
+            if not_zero.is_empty() {
+                self.commit_new_ld(desc)?;
+                return Ok(new_id);
+            }
+            drop(commit);
+            self.zero(not_zero)?;
+        }
     }
 
     /// Open an LD by id and return a handle implementing `LogicalDisk`.
@@ -599,40 +624,49 @@ impl Pool {
     /// that want to address the new range must call `Pool::open_ld` to
     /// get a fresh handle.
     pub fn extend_ld(&self, id: LdId, additional_rows: u16) -> ChunkletResult<u64> {
-        // Lock order matches `drop_ld`: manifest_lock first, then the LD's
-        // io_lock. We take `read` on io_lock so concurrent user IO can run,
-        // but blocks against rebuild/scrub/drop/drain (which take `write`).
-        // Rebuild bumps existing members' `generation`, and we must not
-        // regress those between cloning and re-encoding the descriptor.
-        let _commit = self.manifest_lock.lock();
-        let (runtime, existing) = {
-            let s = self.state.read();
-            let runtime =
-                s.ld_runtime.get(&id).cloned().ok_or_else(|| {
+        loop {
+            // Lock order matches `drop_ld`: manifest_lock first, then the LD's
+            // io_lock. We take `read` on io_lock so concurrent user IO can run,
+            // but blocks against rebuild/scrub/drop/drain (which take `write`).
+            // Rebuild bumps existing members' `generation`, and we must not
+            // regress those between cloning and re-encoding the descriptor.
+            let commit = self.manifest_lock.lock();
+            let (runtime, existing) = {
+                let s = self.state.read();
+                let runtime = s.ld_runtime.get(&id).cloned().ok_or_else(|| {
                     ChunkletError::Invariant(format!("LD {} runtime not found", id))
                 })?;
-            let existing = s
-                .ld_list
-                .find(id)
-                .cloned()
-                .ok_or_else(|| ChunkletError::Invariant(format!("LD {} not found", id)))?;
-            (runtime, existing)
-        };
-        let _io = runtime.io_lock.read();
+                let existing = s
+                    .ld_list
+                    .find(id)
+                    .cloned()
+                    .ok_or_else(|| ChunkletError::Invariant(format!("LD {} not found", id)))?;
+                (runtime, existing)
+            };
+            let io = runtime.io_lock.read();
 
-        if additional_rows == 0 {
-            return existing.capacity_bytes();
+            if additional_rows == 0 {
+                return existing.capacity_bytes();
+            }
+
+            let new_desc = self.plan_rows(&existing, additional_rows)?;
+            let new = &new_desc.members[existing.members.len()..];
+            let not_zero = self.not_zero(new);
+            if !not_zero.is_empty() {
+                drop(io);
+                drop(commit);
+                self.zero(not_zero)?;
+                continue;
+            }
+
+            // Only freshly-allocated members get header writes + bitmap flips.
+            // Touching old members would clobber their rebuild `generation`.
+            self.commit_allocation(&new_desc, new)?;
+
+            let new_capacity = new_desc.capacity_bytes()?;
+            self.state.write().ld_list.upsert(new_desc);
+            return Ok(new_capacity);
         }
-
-        let new_desc = self.plan_rows(&existing, additional_rows)?;
-
-        // Only freshly-allocated members get header writes + bitmap flips.
-        // Touching old members would clobber their rebuild `generation`.
-        self.commit_allocation(&new_desc, &new_desc.members[existing.members.len()..])?;
-
-        let new_capacity = new_desc.capacity_bytes()?;
-        self.state.write().ld_list.upsert(new_desc);
-        Ok(new_capacity)
     }
 
     pub(crate) fn snapshot_free_views(&self) -> ChunkletResult<Vec<PdFreeView>> {

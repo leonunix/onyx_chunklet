@@ -25,6 +25,7 @@ mod crash_tests;
 #[cfg(test)]
 mod write_crash_tests;
 mod backfill;
+mod checked;
 mod cpg;
 mod discard;
 mod discard_in_ld;
@@ -43,9 +44,11 @@ mod resync;
 mod room;
 mod scrub;
 mod view;
+mod zero;
 
 pub use cpg::{CpgDescriptor, CpgList, CpgSpec};
 pub use disk::{AutoRecoverReport, LdRecoverReport, PdSpareRebalance, SpareRebalanceReport};
+pub use checked::{CheckedRead, DiskPlace, ParityFit, Settled};
 pub use drain::DrainReport;
 pub use fsck::FsckReport;
 pub use ld_ops::{set_unlocked_healthy_reads, unlocked_healthy_reads_enabled, LdSpec};
@@ -300,6 +303,8 @@ pub(crate) struct LdRuntime {
     pub faults: FaultReporter,
     /// Failed attempts of [`Pool::record_missed_members`].
     pub failed_marks: AtomicU64,
+    /// See [`Pool::take_damaged_stripes`].
+    pub damaged: Mutex<BTreeSet<(usize, u64)>>,
     epoch: AtomicU64,
     dropped: AtomicBool,
 }
@@ -319,6 +324,7 @@ impl LdRuntime {
             rebuild: new_rebuild_cell(),
             faults: faults.for_new_ld(),
             failed_marks: AtomicU64::new(0),
+            damaged: Mutex::default(),
             epoch: AtomicU64::new(0),
             dropped: AtomicBool::new(false),
         }
@@ -334,7 +340,8 @@ impl LdRuntime {
 
     /// A member of set `set_idx` turned out to have wrong data. Then what a rebuild that
     /// runs took from it is wrong as well. (One that only misses writes from now on had
-    /// good data until then.) The caller holds `io_lock.write()`, as does a commit.
+    /// good data until then.) The caller holds `io_lock`, so that no commit is under way; that
+    /// of a write is not needed.
     pub fn has_wrong_data(&self, set_idx: usize) {
         let progress = self.rebuild.read();
         if let Some(sr) = progress.as_ref().and_then(|p| p.filling(set_idx)) {

@@ -223,6 +223,26 @@ impl RawDevice {
         Ok(())
     }
 
+    /// Make the range read as zeros. The disk does it by itself if it can.
+    pub fn write_zeros(&self, offset: u64, len: u64) -> ChunkletResult<()> {
+        self.bounds_check(offset, len)?;
+        let mode = libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE;
+        // SAFETY: no memory of ours is involved, and our fd is valid.
+        let done = unsafe {
+            libc::fallocate(self.file.as_raw_fd(), mode, offset as libc::off_t, len as libc::off_t)
+        };
+        if done == 0 {
+            return Ok(());
+        }
+        // Not every file system can.
+        let zeros = AlignedBuf::new(1 << 20)?;
+        for at in (offset..offset + len).step_by(zeros.len()) {
+            let n = (offset + len - at).min(zeros.len() as u64) as usize;
+            self.write_at(&zeros.as_slice()[..n], at)?;
+        }
+        Ok(())
+    }
+
     pub fn sync(&self) -> ChunkletResult<()> {
         if !self.sync_required {
             return Ok(());
