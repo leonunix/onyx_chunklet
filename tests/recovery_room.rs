@@ -148,6 +148,30 @@ fn the_room_can_be_given_up() {
     assert_eq!(t.room().short.unwrap().1, 10);
 }
 
+/// What an installer asks before it makes the LD.
+#[test]
+fn the_rows_that_fit_are_known_beforehand() {
+    let t = TestPool::new(5, 20);
+    let mirror = |rows| LdSpec::mirror(2, 1, rows, 0);
+    assert_eq!(t.pool.rows_that_fit(mirror(1)).unwrap(), 40);
+    t.pool.create_ld(mirror(10)).unwrap();
+    assert_eq!(t.pool.rows_that_fit(mirror(0)).unwrap(), 30);
+    // Two disks can fail one after the other: a set needs four of the five.
+    let raid6 = |rows| LdSpec::raid6(2, 1, rows, 0);
+    let rows = t.pool.rows_that_fit(raid6(1)).unwrap();
+    no_room(t.pool.create_ld(raid6(rows + 1)).unwrap_err());
+    t.pool.create_ld(raid6(rows)).unwrap();
+    assert_eq!(t.pool.rows_that_fit(mirror(1)).unwrap(), 0);
+
+    t.pool.set_keep_recovery_room(false);
+    let rows = t.pool.rows_that_fit(mirror(1)).unwrap();
+    assert!(rows > 0);
+    t.pool.create_ld(mirror(rows)).unwrap();
+    assert_eq!(t.pool.metrics().unwrap().free_chunklets, 0);
+    // Wider than the pool.
+    assert_eq!(t.pool.rows_that_fit(LdSpec::raid6(4, 1, 1, 0)).unwrap(), 0);
+}
+
 /// Every set is on every disk. No amount of free room helps, a new disk does.
 #[test]
 fn a_pool_as_wide_as_its_sets_can_be_filled() {

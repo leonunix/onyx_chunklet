@@ -365,6 +365,20 @@ impl LdSpec {
             ha_domain: HaDomain::Pd,
         }
     }
+
+    /// An LD like this that has no rows yet.
+    pub(super) fn without_rows(&self, id: LdId) -> LdDescriptor {
+        LdDescriptor {
+            id,
+            raid_level: self.raid_level,
+            set_size: self.set_size,
+            row_size: self.row_size,
+            num_rows: 0,
+            strip_size_log2: self.strip_size_log2,
+            ha_domain: self.ha_domain,
+            members: Vec::new(),
+        }
+    }
 }
 
 impl Pool {
@@ -466,17 +480,7 @@ impl Pool {
         let _commit = self.manifest_lock.lock();
 
         let new_id = LdId::new_v4();
-        let empty = LdDescriptor {
-            id: new_id,
-            raid_level: spec.raid_level,
-            set_size: spec.set_size,
-            row_size: spec.row_size,
-            num_rows: 0,
-            strip_size_log2: spec.strip_size_log2,
-            ha_domain: spec.ha_domain,
-            members: Vec::new(),
-        };
-        let desc = self.plan_rows(&empty, spec.num_rows)?;
+        let desc = self.plan_rows(&spec.without_rows(new_id), spec.num_rows)?;
 
         self.commit_new_ld(desc)?;
         Ok(new_id)

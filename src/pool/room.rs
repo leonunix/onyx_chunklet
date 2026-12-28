@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use crate::allocator::{plan_alloc, AllocRequest};
 use crate::error::{ChunkletError, ChunkletResult};
 use crate::ld::descriptor::LdDescriptor;
-use crate::pool::ld_ops::role_pattern_for;
+use crate::pool::ld_ops::{role_pattern_for, LdSpec};
 use crate::pool::placement::{share_out, SetGroup, Waiting};
 use crate::pool::Pool;
 use crate::types::{LdId, LdMember, PdId, RaidLevel};
@@ -107,11 +107,50 @@ impl Pool {
         Ok(after == 0 || after <= homeless(&room))
     }
 
+    /// How many rows a new LD like `spec` can have: what [`Pool::create_ld`] would still
+    /// accept. `spec.num_rows` does not count.
+    pub fn rows_that_fit(&self, spec: LdSpec) -> ChunkletResult<u16> {
+        let _commit = self.manifest_lock.lock();
+        let free: usize = self.room()?.free.values().sum();
+        let per_row = (spec.set_size as usize * spec.row_size as usize).max(1);
+        let most = (free / per_row).min(u16::MAX as usize) as u16;
+        let empty = spec.without_rows(LdId::new_v4());
+        let try_rows = self.rows_planner(&empty)?;
+        Ok(match try_rows(most) {
+            Ok(_) => most,
+            Err(_) => most_rows(most, try_rows),
+        })
+    }
+
     /// `base` with `rows` more rows on free chunklets, if that leaves enough room. The
     /// caller holds `manifest_lock`.
     pub(super) fn plan_rows(&self, base: &LdDescriptor, rows: u16) -> ChunkletResult<LdDescriptor> {
+        let try_rows = self.rows_planner(base)?;
+        let err = match try_rows(rows) {
+            Err(e) if rows > 0 && self.keep_recovery_room.load(Ordering::Relaxed) => e,
+            done => return done,
+        };
+        Err(match (most_rows(rows, try_rows), err) {
+            (0, ChunkletError::NoRoom(why)) => {
+                ChunkletError::NoRoom(format!("{why}. There is no room for even one, add a disk"))
+            }
+            (0, e) => e,
+            (n, ChunkletError::NoRoom(why)) => {
+                ChunkletError::NoRoom(format!("{why}. There is room for {n} rows"))
+            }
+            (n, e) => ChunkletError::NoRoom(format!("{e}. There is room for {n} rows")),
+        })
+    }
+
+    /// Plans `base` with that many more rows, or tells why it cannot have them.
+    fn rows_planner<'a>(
+        &'a self,
+        base: &'a LdDescriptor,
+    ) -> ChunkletResult<impl Fn(u16) -> ChunkletResult<LdDescriptor> + 'a> {
         let views = self.snapshot_free_views()?;
-        let plan = |rows: u16| -> ChunkletResult<LdDescriptor> {
+        let keep_room = self.keep_recovery_room.load(Ordering::Relaxed);
+        let room = keep_room.then(|| self.room()).transpose()?;
+        Ok(move |rows: u16| {
             let num_rows = base.num_rows.checked_add(rows).ok_or_else(|| {
                 ChunkletError::Invariant(format!("{} + {rows} rows overflow", base.num_rows))
             })?;
@@ -126,45 +165,29 @@ impl Pool {
             let mut desc = base.clone();
             desc.num_rows = num_rows;
             desc.members.extend(plan_alloc(&request, views.clone())?.members);
-            Ok(desc)
-        };
-        if !self.keep_recovery_room.load(Ordering::Relaxed) {
-            return plan(rows);
-        }
-        let room = self.room()?;
-        let try_rows = |rows: u16| {
-            let desc = plan(rows)?;
-            match room.with(&desc).left(|m| self.is_lost(m)).short {
+            let left = room.as_ref().map(|room| room.with(&desc).left(|m| self.is_lost(m)));
+            match left.and_then(|left| left.short) {
                 None => Ok(desc),
                 Some((pd_id, homeless)) => Err(ChunkletError::NoRoom(format!(
                     "with {rows} more rows the pool could not replace a disk that fails: \
                      {homeless} chunklets of PD {pd_id} would find no place on the others"
                 ))),
             }
-        };
-        let err = match try_rows(rows) {
-            Err(e) if rows > 0 => e,
-            done => return done,
-        };
-        let (mut fits, mut too_many) = (0, rows);
-        while fits + 1 < too_many {
-            let n = fits + (too_many - fits) / 2;
-            match try_rows(n) {
-                Ok(_) => fits = n,
-                Err(_) => too_many = n,
-            }
-        }
-        Err(match (fits, err) {
-            (0, ChunkletError::NoRoom(why)) => {
-                ChunkletError::NoRoom(format!("{why}. There is no room for even one, add a disk"))
-            }
-            (0, e) => e,
-            (n, ChunkletError::NoRoom(why)) => {
-                ChunkletError::NoRoom(format!("{why}. There is room for {n} rows"))
-            }
-            (n, e) => ChunkletError::NoRoom(format!("{e}. There is room for {n} rows")),
         })
     }
+}
+
+/// The most rows below `too_many` that `try_rows` can plan.
+fn most_rows(mut too_many: u16, try_rows: impl Fn(u16) -> ChunkletResult<LdDescriptor>) -> u16 {
+    let mut fits = 0;
+    while fits + 1 < too_many {
+        let n = fits + (too_many - fits) / 2;
+        match try_rows(n) {
+            Ok(_) => fits = n,
+            Err(_) => too_many = n,
+        }
+    }
+    fits
 }
 
 impl Room {
